@@ -4,8 +4,8 @@
  * All pins must be in GPIO bank 0 (0..31) so a single SET/CLR register write
  * can change several at once. Physical header pin numbers are in comments.
  *
- * Every signal goes through a 74AHCT245 (or 74AHCT541) buffer powered from
- * the *switched* LCD 5V rail, see README.md.
+ * Signals are wired directly at 3.3V; if the panel misreads them, buffer the
+ * clocks (SCP/LP/FP) with a 74AHCT125 on the switched LCD 5V, see README.md.
  */
 #ifndef T1K_PINS_H
 #define T1K_PINS_H
@@ -24,9 +24,9 @@
 #define PIN_SCP 24  /* header 18 -> PJ7-9  shift clock          */
 #define PIN_LP 25   /* header 22 -> PJ7-8  line latch pulse     */
 #define PIN_FP 26   /* header 37 -> PJ7-7  frame pulse          */
-#define PIN_PVBL 27 /* header 13 -> PJ7-1  unknown, see --pvbl  */
+#define PIN_PVBL 27 /* header 13 -> PJ7-1  backlight on (active high) */
 
-/* Backlight control (":000" suffix in the manual = active low). */
+/* Other backlight lines (":000" suffix = active low); exact role unconfirmed. */
 #define PIN_CBLON 5 /* header 29 -> PJ7-3 */
 #define PIN_CBLHI 6 /* header 31 -> PJ7-4 */
 #define CBL_ACTIVE_LOW 1

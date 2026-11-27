@@ -52,7 +52,6 @@ _Static_assert(PIN_UD0 < 32 && PIN_UD1 < 32 && PIN_UD2 < 32 && PIN_UD3 < 32 &&
 static const int data_pins[8] = {PIN_UD0, PIN_UD1, PIN_UD2, PIN_UD3,
                                  PIN_LD0, PIN_LD1, PIN_LD2, PIN_LD3};
 
-enum pvbl_mode { PVBL_LOW, PVBL_HIGH, PVBL_FRAME, PVBL_LINE };
 enum backlight { BL_OFF, BL_ON, BL_HIGH };
 
 static struct {
@@ -63,7 +62,6 @@ static struct {
     int fp_line;      /* which line's LP pulse gets FP asserted */
     bool lsb_first;   /* first pixel of a 4-pixel group on D0 instead of D3 */
     bool invert;      /* swap dark/clear */
-    enum pvbl_mode pvbl;
     enum backlight backlight;
     int cpu;
     bool rt;
@@ -82,7 +80,6 @@ static struct {
     .slowdown = 4,
     .lp_width = 8,
     .fp_line = 0,
-    .pvbl = PVBL_FRAME,
     .backlight = BL_ON,
     .cpu = 3,
     .vee_delay_frames = 10,
@@ -172,8 +169,11 @@ static void gpio_init(void) {
         if (m & BIT(pin)) gpio_fsel(pin, FSEL_OUT);
 }
 
+/* PVBL (active high) switches the backlight on. CBLON/CBLHI are driven along
+ * with it; their exact role is unconfirmed (CBLHI likely selects brightness). */
 static void set_backlight(enum backlight bl) {
     bool on = bl != BL_OFF, hi = bl == BL_HIGH;
+    gpio[on ? REG_SET : REG_CLR] = BIT(PIN_PVBL);
     uint32_t on_bit = BIT(PIN_CBLON), hi_bit = BIT(PIN_CBLHI);
     if (CBL_ACTIVE_LOW) {
         gpio[on ? REG_CLR : REG_SET] = on_bit;
@@ -197,7 +197,9 @@ static void gpio_release(void) {
 
 static uint8_t *frames[3]; /* packed: half rows * clocks bytes */
 #define TB_DIRTY 4u
-static _Atomic unsigned tb_pending = 1; /* reader starts on 0, writer on 2 */
+/* Each variable shared between threads sits on its own cache line, so the
+ * main thread reading one never stalls the scan thread writing another. */
+static _Alignas(64) _Atomic unsigned tb_pending = 1; /* reader starts on 0, writer on 2 */
 static int tb_writer = 2;
 
 static void tb_publish(void) {
@@ -206,8 +208,11 @@ static void tb_publish(void) {
 
 /* ---------------------------------------------------------- scan thread */
 
-static atomic_bool stop_requested;
-static _Atomic uint64_t st_frames, st_overruns, st_max_late_ns;
+static _Alignas(64) atomic_bool stop_requested;
+static _Alignas(64) _Atomic uint64_t st_frames;
+static _Alignas(64) _Atomic uint64_t st_overruns;
+static _Alignas(64) _Atomic uint64_t st_max_late_ns;
+static _Alignas(64) _Atomic uint64_t st_max_shift_ns;
 
 static inline uint64_t now_ns(void) {
     struct timespec t;
@@ -217,17 +222,18 @@ static inline uint64_t now_ns(void) {
 
 static inline void shift_line(const uint8_t *row) {
     const uint32_t scp = BIT(PIN_SCP);
+    /* Only the SCP low/high phases are stretched by --slowdown; the data
+     * writes happen once, in the middle of the low phase:
+     *   SCP low (slowdown writes, = hold time) -> data -> SCP high (slowdown). */
     for (int c = 0; c < clocks; c++) {
         uint8_t b = row[c];
-        gclr(scp);        /* falling edge: panel latches previous data */
-        gclr(lut_clr[b]); /* change data while SCP is low            */
-        gset(lut_set[b]);
+        gclr(scp);                  /* falling edge: panel latches previous data */
+        gpio[REG_CLR] = lut_clr[b]; /* change data while SCP is low            */
+        gpio[REG_SET] = lut_set[b];
         gset(scp); /* rising edge */
     }
     gclr(scp); /* falling edge for the last group */
 }
-
-static void set_pin(int pin, bool v) { (v ? gset : gclr)(BIT(pin)); }
 
 static void *scan_thread(void *arg) {
     (void)arg;
@@ -246,8 +252,7 @@ static void *scan_thread(void *arg) {
     const uint32_t lp = BIT(PIN_LP), fp = BIT(PIN_FP);
     unsigned disp = 0;
     uint64_t frame = 0, stop_at = 0;
-    bool vee_on = false, m = false, stopping = false;
-    set_pin(PIN_PVBL, cfg.pvbl == PVBL_HIGH);
+    bool vee_on = false, stopping = false;
     uint64_t next = now_ns();
 
     for (;;) {
@@ -255,10 +260,12 @@ static void *scan_thread(void *arg) {
             disp = atomic_exchange(&tb_pending, disp) & 3;
         const uint8_t *fb = frames[disp];
 
-        if (cfg.pvbl == PVBL_FRAME) set_pin(PIN_PVBL, m = !m);
-
         for (int line = 0; line < half; line++) {
+            uint64_t t0 = now_ns();
             shift_line(fb + (size_t)line * clocks);
+            uint64_t shift = now_ns() - t0;
+            if (shift > atomic_load_explicit(&st_max_shift_ns, memory_order_relaxed))
+                atomic_store_explicit(&st_max_shift_ns, shift, memory_order_relaxed);
 
             /* Pace on the latch so every row is driven for the same time. */
             next += line_ns;
@@ -282,7 +289,6 @@ static void *scan_thread(void *arg) {
             for (int k = 1; k < cfg.lp_width; k++) gset(lp);
             gclr(lp);
             if (is_fp) gclr(fp);
-            if (cfg.pvbl == PVBL_LINE) set_pin(PIN_PVBL, m = !m);
         }
         frame++;
         atomic_store_explicit(&st_frames, frame, memory_order_relaxed);
@@ -291,14 +297,16 @@ static void *scan_thread(void *arg) {
          * frames, off first on shutdown, then keep scanning while it decays. */
         if (!stopping && atomic_load(&stop_requested)) {
             stopping = true;
+            set_backlight(BL_OFF);
             gpio[REG_CLR] = BIT(PIN_VEE_EN);
             vee_on = false;
             stop_at = frame + (uint64_t)cfg.fps / 5 + 1; /* ~200 ms */
         }
         if (stopping && frame >= stop_at) break;
-        if (!stopping && !vee_on && !cfg.no_vee && frame >= (uint64_t)cfg.vee_delay_frames) {
-            gpio[REG_SET] = BIT(PIN_VEE_EN);
+        if (!stopping && !vee_on && frame >= (uint64_t)cfg.vee_delay_frames) {
+            if (!cfg.no_vee) gpio[REG_SET] = BIT(PIN_VEE_EN);
             vee_on = true;
+            set_backlight(cfg.backlight);
         }
     }
     return NULL;
@@ -490,13 +498,12 @@ static void usage(void) {
         "\n"
         "  --size WxH          panel size (default 640x400)\n"
         "  --fps N             refresh rate (default 70)\n"
-        "  --slowdown N        repeat each GPIO write N times, lowers SCP speed (default 4)\n"
+        "  --slowdown N        stretch each SCP high/low phase to N GPIO writes (default 4)\n"
         "  --lp-width N        LP pulse width in GPIO writes (default 8)\n"
         "  --fp-line N         line whose latch carries FP (default 0)\n"
         "  --lsb-first         first pixel of each group on D0 (default D3)\n"
         "  --invert            swap dark and clear pixels\n"
-        "  --pvbl MODE         low | high | frame | line  (toggle per frame/line; default frame)\n"
-        "  --backlight MODE    off | on | high (default on)\n"
+        "  --backlight MODE    off | on | high (default on; turned on once VEE is up)\n"
         "  --no-vee            never enable VEE (scope/timing tests)\n"
         "  --vee-delay N       frames before VEE is enabled (default 10)\n"
         "  --cpu N             core for the scan thread (default 3, isolate it with isolcpus=3)\n"
@@ -517,12 +524,11 @@ static int parse_enum(const char *s, const char *const *names) {
 }
 
 int main(int argc, char **argv) {
-    static const char *pvbl_names[] = {"low", "high", "frame", "line", NULL};
     static const char *bl_names[] = {"off", "on", "high", NULL};
     static const struct option opts[] = {
         {"source", 1, 0, 's'},    {"size", 1, 0, 'S'},      {"fps", 1, 0, 'f'},
         {"slowdown", 1, 0, 'w'},  {"lp-width", 1, 0, 'l'},  {"fp-line", 1, 0, 'F'},
-        {"lsb-first", 0, 0, 'L'}, {"invert", 0, 0, 'i'},    {"pvbl", 1, 0, 'p'},
+        {"lsb-first", 0, 0, 'L'}, {"invert", 0, 0, 'i'},
         {"backlight", 1, 0, 'b'}, {"no-vee", 0, 0, 'n'},    {"vee-delay", 1, 0, 'v'},
         {"cpu", 1, 0, 'c'},       {"rt", 0, 0, 'r'},        {"dither", 0, 0, 'd'},
         {"threshold", 1, 0, 't'}, {"fb-offset", 1, 0, 'o'}, {"fb-scale", 1, 0, 'x'},
@@ -541,7 +547,6 @@ int main(int argc, char **argv) {
         case 'F': cfg.fp_line = atoi(optarg); break;
         case 'L': cfg.lsb_first = true; break;
         case 'i': cfg.invert = true; break;
-        case 'p': cfg.pvbl = parse_enum(optarg, pvbl_names); break;
         case 'b': cfg.backlight = parse_enum(optarg, bl_names); break;
         case 'n': cfg.no_vee = true; break;
         case 'v': cfg.vee_delay_frames = atoi(optarg); break;
@@ -604,13 +609,22 @@ int main(int argc, char **argv) {
     gpio_init();
     gpio[REG_SET] = BIT(PIN_LCD5V_EN); /* logic power first */
     usleep(20000);
-    set_backlight(cfg.backlight);
 
     pthread_t th;
     if (pthread_create(&th, NULL, scan_thread, NULL)) {
         perror("pthread_create");
         gpio_release();
         return 1;
+    }
+    /* Keep this thread (framebuffer copy, stats printing) off the scan core. */
+    {
+        cpu_set_t others;
+        CPU_ZERO(&others);
+        long n = sysconf(_SC_NPROCESSORS_CONF);
+        for (int i = 0; i < n; i++)
+            if (i != cfg.cpu) CPU_SET(i, &others);
+        if (n > 1 && pthread_setaffinity_np(pthread_self(), sizeof others, &others))
+            fprintf(stderr, "warning: could not move main thread off CPU %d\n", cfg.cpu);
     }
     fprintf(stderr, "scanning %dx%d @ %d Hz on CPU %d, VEE %s. Ctrl-C to stop.\n", cfg.width,
             cfg.height, cfg.fps, cfg.cpu, cfg.no_vee ? "disabled" : "enabled after warm-up");
@@ -625,10 +639,15 @@ int main(int argc, char **argv) {
         usleep(1000000 / (unsigned)cfg.conv_hz);
         if (cfg.stats && now_ns() - last_stats >= 5000000000ull) {
             uint64_t t = now_ns(), fr = atomic_load(&st_frames);
-            fprintf(stderr, "%.1f fps, overruns %llu, max late %.1f us\n",
+            double line_us = 1e6 / ((double)cfg.fps * half);
+            double shift_us = (double)atomic_exchange(&st_max_shift_ns, 0) / 1000.0;
+            fprintf(stderr,
+                    "%.1f fps, overruns %llu, max late %.1f us, "
+                    "max shift %.1f of %.1f us per line (%.0f%%)\n",
                     (double)(fr - last_frames) * 1e9 / (double)(t - last_stats),
                     (unsigned long long)atomic_load(&st_overruns),
-                    (double)atomic_exchange(&st_max_late_ns, 0) / 1000.0);
+                    (double)atomic_exchange(&st_max_late_ns, 0) / 1000.0, shift_us, line_us,
+                    100.0 * shift_us / line_us);
             last_stats = t;
             last_frames = fr;
         }
