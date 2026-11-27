@@ -14,9 +14,11 @@ Raspberry Pi 4 ──GPIO (3.3V, direct)──► PJ7  LCD (640x400 dual-scan ST
   standard USB boot keyboard, plus a serial port that logs matrix events.
 - `tools/map_keys.py`: press each key when asked; it writes `keyboard/src/keymap.h`.
 
-> **Known:** PVBL is the backlight-on signal; VEE is −22 V.
-> **Unverified so far:** the panel timing details (bit order, FP position) and
-> the exact role of CBLON/CBLHI. The driver has flags for the timing details
+> **Known:** PVBL (pin 1, thick wire, returning on pin 2) is the backlight's
+> **power supply**, not a logic signal. VEE is −22 V.
+> **Unverified so far:** the panel timing details (bit order, FP position),
+> the voltage PVBL needs (5V did not start the inverter), and the exact role
+> of CBLON/CBLHI. The driver has flags for the timing details
 > (see bring-up below). The panel's part number (sticker on the back of the
 > LCD module) would lead to a datasheet that settles them.
 
@@ -28,7 +30,7 @@ Raspberry Pi 4 ──GPIO (3.3V, direct)──► PJ7  LCD (640x400 dual-scan ST
 
 | PJ7 | Signal | Meaning (best guess) | Pi GPIO (header pin) |
 |---|---|---|---|
-| 1 | PVBL | backlight on (active high) | 27 (13) |
+| 1 | PVBL | backlight power (voltage unconfirmed) | via backlight switch, enable GPIO 27 (13). **Never direct to GPIO** |
 | 2, 6, 10, 17, 22 | GND | | GND |
 | 3 | CBLON (active low) | backlight-related, unconfirmed | 5 (29) |
 | 4 | CBLHI (active low) | probably brightness select, unconfirmed | 6 (31) |
@@ -47,12 +49,12 @@ Pins are defined in `lcd/pins.h`. All must stay in GPIO 0–31.
 
 | Header | GPIO | Signal | Goes to |
 |---|---|---|---|
-| 2 / 4 | 5V | 5V supply | 5V switch input (→ PJ7-15), VEE supply input |
+| 2 / 4 | 5V | 5V supply | 5V switch input (→ PJ7-15), VEE supply input, backlight switch input if PVBL turns out to be 5V |
 | 6 | GND | GND | PJ7-2 |
 | 9 | GND | GND | PJ7-6 |
 | 11 | 17 | UD1 | PJ7-12 |
 | 12 | 18 | UD2 | PJ7-13 |
-| 13 | 27 | PVBL | PJ7-1 |
+| 13 | 27 | BL_EN | backlight switch (NPN base via 1k) → switched supply to PJ7-1 (PVBL). **Not direct to PJ7-1** |
 | 14 | GND | GND | PJ7-10 |
 | 15 | 22 | LD2 | PJ7-20 |
 | 16 | 23 | LD3 | PJ7-21 |
@@ -116,10 +118,19 @@ the common ground.
      drive the VEE enable.
    - At 70 Hz, FP arrives every 14 ms. If it stops for more than about 45 ms,
      VEE is cut in hardware.
-5. **Backlight.** PVBL (and CBLON/CBLHI) are only control lines. Find out where the
-   backlight inverter is (lid or mainboard) and how it is powered. If the
-   inverter is on the dead mainboard, you'll need a replacement inverter
-   (EL or CCFL, depending on the lamp).
+5. **Backlight.** PVBL (PJ7-1) powers the backlight inverter in the lid, with
+   PJ7-2 as its return. CBLON/CBLHI are probably the inverter's on and
+   brightness controls.
+   - Switch PVBL with a second P-MOSFET high-side switch, built like the
+     LCD5V one, with its NPN driven from GPIO 27. Never connect PJ7-1 to a
+     GPIO: a pin can't supply the inverter's current.
+   - The voltage is still unknown. 5V drew only about 60 mA in total with
+     every CBLON/CBLHI combination, so the inverter didn't start. Check the
+     manual's power-supply table, or the inverter's capacitor ratings and
+     chip part number, before trying anything higher. If it needs more than
+     5V, add a boost converter in front of the switch.
+   - If the inverter or lamp is dead, a white LED backlight cut to size
+     (5V, dimmable from GPIO 27 with PWM) is a simpler replacement.
 
 ## 2. Keyboard hardware (PJ8 → Pico)
 

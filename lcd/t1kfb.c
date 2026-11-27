@@ -169,8 +169,9 @@ static void gpio_init(void) {
         if (m & BIT(pin)) gpio_fsel(pin, FSEL_OUT);
 }
 
-/* PVBL (active high) switches the backlight on. CBLON/CBLHI are driven along
- * with it; their exact role is unconfirmed (CBLHI likely selects brightness). */
+/* PIN_PVBL enables the switch that powers PJ7-1 (the backlight supply).
+ * CBLON/CBLHI are driven along with it; their exact role is unconfirmed
+ * (probably inverter on and brightness select). */
 static void set_backlight(enum backlight bl) {
     bool on = bl != BL_OFF, hi = bl == BL_HIGH;
     gpio[on ? REG_SET : REG_CLR] = BIT(PIN_PVBL);
@@ -213,6 +214,9 @@ static _Alignas(64) _Atomic uint64_t st_frames;
 static _Alignas(64) _Atomic uint64_t st_overruns;
 static _Alignas(64) _Atomic uint64_t st_max_late_ns;
 static _Alignas(64) _Atomic uint64_t st_max_shift_ns;
+static _Alignas(64) _Atomic uint64_t st_sum_shift_ns;
+static _Alignas(64) _Atomic uint64_t st_lines;
+static _Alignas(64) _Atomic uint64_t st_late_lines;
 
 static inline uint64_t now_ns(void) {
     struct timespec t;
@@ -259,11 +263,13 @@ static void *scan_thread(void *arg) {
         if (atomic_load_explicit(&tb_pending, memory_order_acquire) & TB_DIRTY)
             disp = atomic_exchange(&tb_pending, disp) & 3;
         const uint8_t *fb = frames[disp];
+        uint64_t frame_shift_ns = 0, frame_late_lines = 0;
 
         for (int line = 0; line < half; line++) {
             uint64_t t0 = now_ns();
             shift_line(fb + (size_t)line * clocks);
             uint64_t shift = now_ns() - t0;
+            frame_shift_ns += shift;
             if (shift > atomic_load_explicit(&st_max_shift_ns, memory_order_relaxed))
                 atomic_store_explicit(&st_max_shift_ns, shift, memory_order_relaxed);
 
@@ -272,6 +278,7 @@ static void *scan_thread(void *arg) {
             uint64_t t = now_ns();
             if (t > next) {
                 uint64_t late = t - next;
+                if (late > line_ns / 10) frame_late_lines++; /* row visibly darker */
                 if (late > atomic_load_explicit(&st_max_late_ns, memory_order_relaxed))
                     atomic_store_explicit(&st_max_late_ns, late, memory_order_relaxed);
                 if (late > line_ns) {
@@ -292,6 +299,10 @@ static void *scan_thread(void *arg) {
         }
         frame++;
         atomic_store_explicit(&st_frames, frame, memory_order_relaxed);
+        atomic_fetch_add_explicit(&st_sum_shift_ns, frame_shift_ns, memory_order_relaxed);
+        atomic_fetch_add_explicit(&st_lines, (uint64_t)half, memory_order_relaxed);
+        if (frame_late_lines)
+            atomic_fetch_add_explicit(&st_late_lines, frame_late_lines, memory_order_relaxed);
 
         /* VEE only while we are clocking the panel: on after a few good
          * frames, off first on shutdown, then keep scanning while it decays. */
@@ -454,31 +465,60 @@ static inline unsigned chan8(uint32_t px, const struct fb_bitfield *bf) {
     return bf->length >= 8 ? v >> (bf->length - 8) : (v * 255) / ((1u << bf->length) - 1);
 }
 
-static inline unsigned fb_luma(unsigned sx, unsigned sy) {
-    if (sx >= fbs.v.xres || sy >= fbs.v.yres) return 255;
-    unsigned bpp = fbs.v.bits_per_pixel / 8;
-    const uint8_t *p = fbs.mem + (size_t)(sy + fbs.v.yoffset) * fbs.f.line_length +
-                       (size_t)(sx + fbs.v.xoffset) * bpp;
-    uint32_t px = 0;
-    for (unsigned i = 0; i < bpp; i++) px |= (uint32_t)p[i] << (8 * i);
-    return (chan8(px, &fbs.v.red) * 77 + chan8(px, &fbs.v.green) * 150 +
-            chan8(px, &fbs.v.blue) * 29) >> 8;
-}
-
+/*
+ * The framebuffer is uncached memory, and every read of it is a separate trip
+ * over the same bus the GPIO writes use. So each source row is copied once
+ * with memcpy (wide, sequential reads) into a cached buffer, and the per-pixel
+ * work happens there. Reading it pixel by pixel stalled the scan thread.
+ */
 static void fb_render(void) {
     static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-    const int s = cfg.fb_scale;
-    for (int y = 0; y < cfg.height; y++)
-        for (int x = 0; x < cfg.width; x++) {
-            unsigned sum = 0;
-            for (int dy = 0; dy < s; dy++)
-                for (int dx = 0; dx < s; dx++)
-                    sum += fb_luma((unsigned)(cfg.fb_xoff + x * s + dx),
-                                   (unsigned)(cfg.fb_yoff + y * s + dy));
-            unsigned l = sum / (unsigned)(s * s);
-            unsigned th = cfg.dither ? bayer[y & 3][x & 3] * 16u + 8u : (unsigned)cfg.threshold;
-            img[(size_t)y * cfg.width + x] = l < th; /* dark source pixel -> ink */
+    static uint8_t *rowbuf;
+    static uint32_t *sum;
+    static unsigned cap_span, cap_w;
+    const int s = cfg.fb_scale, W = cfg.width;
+    const unsigned bpp = fbs.v.bits_per_pixel / 8;
+    const unsigned span = (unsigned)(W * s); /* source pixels per output row */
+    if (span > cap_span) {
+        free(rowbuf);
+        rowbuf = malloc((size_t)span * 4);
+        cap_span = span;
+    }
+    if ((unsigned)W > cap_w) {
+        free(sum);
+        sum = malloc((size_t)W * sizeof *sum);
+        cap_w = (unsigned)W;
+    }
+    const unsigned sx0 = (unsigned)cfg.fb_xoff;
+    for (int y = 0; y < cfg.height; y++) {
+        memset(sum, 0, (size_t)W * sizeof *sum);
+        for (int dy = 0; dy < s; dy++) {
+            unsigned sy = (unsigned)(cfg.fb_yoff + y * s + dy), n = 0;
+            if (sy < fbs.v.yres && sx0 < fbs.v.xres) {
+                n = fbs.v.xres - sx0 < span ? fbs.v.xres - sx0 : span;
+                memcpy(rowbuf,
+                       fbs.mem + (size_t)(sy + fbs.v.yoffset) * fbs.f.line_length +
+                           (size_t)(sx0 + fbs.v.xoffset) * bpp,
+                       (size_t)n * bpp);
+            }
+            for (unsigned i = 0; i < span; i++) {
+                unsigned l = 255; /* outside the framebuffer: blank */
+                if (i < n) {
+                    const uint8_t *p = rowbuf + (size_t)i * bpp;
+                    uint32_t px = 0;
+                    for (unsigned b = 0; b < bpp; b++) px |= (uint32_t)p[b] << (8 * b);
+                    l = (chan8(px, &fbs.v.red) * 77 + chan8(px, &fbs.v.green) * 150 +
+                         chan8(px, &fbs.v.blue) * 29) >> 8;
+                }
+                sum[i / (unsigned)s] += l;
+            }
         }
+        for (int x = 0; x < W; x++) {
+            unsigned l = sum[x] / (unsigned)(s * s);
+            unsigned th = cfg.dither ? bayer[y & 3][x & 3] * 16u + 8u : (unsigned)cfg.threshold;
+            img[(size_t)y * W + x] = l < th; /* dark source pixel -> ink */
+        }
+    }
 }
 
 /* --------------------------------------------------------------- main */
@@ -640,14 +680,21 @@ int main(int argc, char **argv) {
         if (cfg.stats && now_ns() - last_stats >= 5000000000ull) {
             uint64_t t = now_ns(), fr = atomic_load(&st_frames);
             double line_us = 1e6 / ((double)cfg.fps * half);
-            double shift_us = (double)atomic_exchange(&st_max_shift_ns, 0) / 1000.0;
+            double max_us = (double)atomic_exchange(&st_max_shift_ns, 0) / 1000.0;
+            uint64_t lines = atomic_exchange(&st_lines, 0);
+            double avg_us = lines ? (double)atomic_exchange(&st_sum_shift_ns, 0) / 1000.0 /
+                                        (double)lines
+                                  : 0.0;
+            uint64_t late = atomic_exchange(&st_late_lines, 0);
+            /* All counters below cover the last interval only. */
             fprintf(stderr,
-                    "%.1f fps, overruns %llu, max late %.1f us, "
-                    "max shift %.1f of %.1f us per line (%.0f%%)\n",
-                    (double)(fr - last_frames) * 1e9 / (double)(t - last_stats),
-                    (unsigned long long)atomic_load(&st_overruns),
-                    (double)atomic_exchange(&st_max_late_ns, 0) / 1000.0, shift_us, line_us,
-                    100.0 * shift_us / line_us);
+                    "%.1f fps | shift avg %.1f max %.1f of %.1f us (avg %.0f%%) | "
+                    "late lines %llu (1 in %llu), overruns %llu, max late %.1f us\n",
+                    (double)(fr - last_frames) * 1e9 / (double)(t - last_stats), avg_us,
+                    max_us, line_us, 100.0 * avg_us / line_us, (unsigned long long)late,
+                    (unsigned long long)(late ? lines / late : 0),
+                    (unsigned long long)atomic_exchange(&st_overruns, 0),
+                    (double)atomic_exchange(&st_max_late_ns, 0) / 1000.0);
             last_stats = t;
             last_frames = fr;
         }

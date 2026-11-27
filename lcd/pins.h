@@ -24,7 +24,9 @@
 #define PIN_SCP 24  /* header 18 -> PJ7-9  shift clock          */
 #define PIN_LP 25   /* header 22 -> PJ7-8  line latch pulse     */
 #define PIN_FP 26   /* header 37 -> PJ7-7  frame pulse          */
-#define PIN_PVBL 27 /* header 13 -> PJ7-1  backlight on (active high) */
+/* Enable for the backlight power switch (active high). The switch feeds
+ * PJ7-1 (PVBL, the backlight supply). Never wire this pin to PJ7-1 directly. */
+#define PIN_PVBL 27 /* header 13 */
 
 /* Other backlight lines (":000" suffix = active low); exact role unconfirmed. */
 #define PIN_CBLON 5 /* header 29 -> PJ7-3 */
