@@ -322,10 +322,12 @@ that do:
 
 - SDL 1.2 with only its `fbcon` driver, which draws to `/dev/fb0` and reads
   the keyboard from the console.
-- SDL 2 with only its DirectFB driver, using DirectFB's fbdev backend
-  (settings in `/etc/directfbrc`). This needs the distro's
-  `libdirectfb-dev`. If your release doesn't have it, only SDL 1.2 is
-  replaced, with a warning.
+- SDL 2 with only its DirectFB driver, using DirectFB's fbdev backend. It
+  uses the distro's `libdirectfb-dev` if there is one. Newer releases
+  dropped DirectFB, so otherwise it builds
+  [DirectFB2](https://github.com/directfb2/DirectFB2), the maintained fork,
+  and installs it under `/usr/local`. Building DirectFB2 needs its
+  `fluxcomp` tool, which is built too and stays in the build tree.
 
 Both leave out X11, Wayland and KMS, so after this every SDL program on the
 Pi draws to the framebuffer, with nothing to configure per program.
@@ -380,8 +382,15 @@ can also copy its settings into your own `~/.dosbox` config.
 - **Speed:** on 64-bit Raspberry Pi OS the packaged `dosbox` (0.74) has no
   dynamic CPU core for AArch64, so heavier games are slow. Try `dosbox-x`
   for those.
-- **DirectFB options** (mode, depth, and so on) go in `/etc/directfbrc`.
-  The install doesn't overwrite an existing one.
+- **DirectFB options** (mode, depth, and so on) go in `directfbrc`:
+  `/etc/directfbrc` for the distro's DirectFB, `/usr/local/etc/directfbrc`
+  for DirectFB2. The install writes both from `sdl/directfbrc`, unless they
+  already exist. `system=fbdev` matters: without it DirectFB2 draws through
+  DRM/KMS when it can, which `t1kfb` can't see.
+- **"No available video device" from an SDL 1.2 program** means it couldn't
+  open `/dev/fb0` for writing (check `ls -l /dev/fb0` and that you're in the
+  `video` group), or the library in use isn't ours (check with
+  `ldd $(command -v dosbox) | grep SDL`).
 - **Grey levels:** most games use colour. On the 1-bit panel, start `t1kfb`
   with `--dither`, or tune `--threshold`. `t1kfb` keeps up if a program
   switches the framebuffer to 8 bpp (palette) or another depth while it

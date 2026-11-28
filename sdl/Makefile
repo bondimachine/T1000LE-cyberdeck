@@ -17,8 +17,9 @@
 #
 #   - SDL 1.2 (libSDL-1.2.so.0) with fbcon only: draws to /dev/fb0.
 #   - SDL 2 (libSDL2-2.0.so.0) with DirectFB only (DirectFB's fbdev system
-#     draws to /dev/fb0). Skipped with a warning if libdirectfb-dev isn't
-#     available.
+#     draws to /dev/fb0). Uses the distro's libdirectfb-dev if there is one;
+#     otherwise builds DirectFB2 (the maintained fork) and its fluxcomp tool
+#     and installs it under /usr/local.
 # Both leave out X11, Wayland and KMS: this machine has no X.
 
 SDL2_BRANCH ?= SDL2
@@ -29,9 +30,12 @@ LIBDIR      := /usr/lib/$(shell gcc -print-multiarch 2>/dev/null)
 OURVER      := 99.0.0
 
 APT_DEPS := build-essential autoconf automake libtool pkg-config git cmake \
-            libasound2-dev libudev-dev
-# Optional: SDL 2 needs DirectFB; PulseAudio/PipeWire output if available.
+            meson ninja-build libasound2-dev libudev-dev
+# Optional: the distro's DirectFB (else DirectFB2 is built); PulseAudio/PipeWire.
 APT_OPTIONAL := libdirectfb-dev libpulse-dev
+
+DFB_PREFIX  := /usr/local
+DFB_ETC     := $(DFB_PREFIX)/etc
 
 all: $(B)/sdl12.stamp $(B)/sdl2.stamp
 
@@ -49,8 +53,40 @@ $(B)/sdl12.stamp: | $(B)/SDL-1.2
 	    --enable-video-fbcon --disable-video-x11 --disable-video-directfb \
 	    --disable-video-opengl --disable-video-dga \
 	    --disable-esd --disable-arts --disable-nas --enable-alsa
+	@grep -q '^#define SDL_VIDEO_DRIVER_FBCON 1' $(B)/SDL-1.2/include/SDL_config.h || \
+	    { echo "error: SDL 1.2 configure left out the fbcon driver (see $(B)/SDL-1.2/config.log)" >&2; exit 1; }
 	$(MAKE) -C $(B)/SDL-1.2 -j$(JOBS)
 	$(MAKE) -C $(B)/SDL-1.2 install
+	touch $@
+
+# --- DirectFB: the distro's, or DirectFB2 built from source ----------------
+# fluxcomp is only needed to build DirectFB2; it stays in the build tree.
+$(B)/flux:
+	mkdir -p $(B)
+	git clone --depth 1 https://github.com/deniskropp/flux.git $@
+
+$(B)/fluxcomp.stamp: | $(B)/flux
+	cd $(B)/flux && autoreconf -fi && ./configure --prefix=$(abspath $(B))/tools
+	$(MAKE) -C $(B)/flux -j$(JOBS)
+	$(MAKE) -C $(B)/flux install
+	touch $@
+
+$(B)/DirectFB2:
+	mkdir -p $(B)
+	git clone --depth 1 https://github.com/directfb2/DirectFB2.git $@
+
+$(B)/directfb.stamp:
+	if pkg-config --exists directfb; then \
+	    echo "using DirectFB $$(pkg-config --modversion directfb) from the system"; \
+	else \
+	    $(MAKE) $(B)/fluxcomp.stamp $(B)/DirectFB2 && \
+	    meson setup --wipe $(B)/DirectFB2/build $(B)/DirectFB2 \
+	        -Dprefix=$(DFB_PREFIX) -Dfbdev=true -Dlinux_input=true \
+	        -Dconstructors=true -Dfluxcomp=$(abspath $(B))/tools/bin/fluxcomp && \
+	    meson compile -C $(B)/DirectFB2/build && \
+	    meson install -C $(B)/DirectFB2/build && ldconfig && \
+	    pkg-config --exists directfb; \
+	fi
 	touch $@
 
 # --- SDL 2 with DirectFB ----------------------------------------------------
@@ -58,20 +94,17 @@ $(B)/SDL2:
 	mkdir -p $(B)
 	git clone --depth 1 -b $(SDL2_BRANCH) https://github.com/libsdl-org/SDL.git $@
 
-# No stamp when DirectFB is missing, so the next install tries again.
-$(B)/sdl2.stamp: | $(B)/SDL2
-	if pkg-config --exists directfb; then \
-	    cmake -S $(B)/SDL2 -B $(B)/SDL2/build -DCMAKE_BUILD_TYPE=Release \
-	        -DCMAKE_INSTALL_PREFIX=$(STAGE) -DSDL_STATIC=OFF -DSDL_TEST=OFF \
-	        -DSDL_DIRECTFB=ON -DSDL_DIRECTFB_SHARED=OFF \
-	        -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_KMSDRM=OFF -DSDL_OPENGL=OFF \
-	        -DSDL_OPENGLES=OFF -DSDL_VULKAN=OFF && \
-	    cmake --build $(B)/SDL2/build -j$(JOBS) && \
-	    cmake --install $(B)/SDL2/build && touch $@; \
-	else \
-	    echo "warning: DirectFB not found (libdirectfb-dev); skipping SDL 2." >&2; \
-	    echo "         SDL 2 programs such as dosbox-x won't reach the framebuffer." >&2; \
-	fi
+$(B)/sdl2.stamp: $(B)/directfb.stamp | $(B)/SDL2
+	cmake -S $(B)/SDL2 -B $(B)/SDL2/build -DCMAKE_BUILD_TYPE=Release \
+	    -DCMAKE_INSTALL_PREFIX=$(STAGE) -DSDL_STATIC=OFF -DSDL_TEST=OFF \
+	    -DSDL_DIRECTFB=ON -DSDL_DIRECTFB_SHARED=OFF \
+	    -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_KMSDRM=OFF -DSDL_OPENGL=OFF \
+	    -DSDL_OPENGLES=OFF -DSDL_VULKAN=OFF
+	@grep -rqs '^#define SDL_VIDEO_DRIVER_DIRECTFB 1' $(B)/SDL2/build --include=SDL_config.h || \
+	    { echo "error: SDL 2 was configured without the DirectFB driver" >&2; exit 1; }
+	cmake --build $(B)/SDL2/build -j$(JOBS)
+	cmake --install $(B)/SDL2/build
+	touch $@
 
 # --- install: replace the system libraries ---------------------------------
 # $(call replace,soname): copy the staged library in as soname.OURVER, run
@@ -90,20 +123,20 @@ install: deps
 	@[ -d "$(LIBDIR)" ] || { echo "no system library dir $(LIBDIR)" >&2; exit 1; }
 	$(MAKE) all
 	$(call replace,libSDL-1.2.so.0)
-	if [ -f $(B)/sdl2.stamp ]; then $(MAKE) install-sdl2; fi
-	@if [ -e /etc/directfbrc ]; then \
-	    echo "note: keeping the existing /etc/directfbrc (see sdl/directfbrc)"; \
-	else install -m 644 directfbrc /etc/directfbrc; fi
-
-install-sdl2:
 	$(call replace,libSDL2-2.0.so.0)
+	@# The distro's DirectFB reads /etc/directfbrc, DirectFB2 $(DFB_ETC)/directfbrc.
+	@for d in /etc $(DFB_ETC); do \
+	    if [ -e $$d/directfbrc ]; then echo "note: keeping the existing $$d/directfbrc"; \
+	    else install -D -m 644 directfbrc $$d/directfbrc; fi; \
+	done
 
 uninstall:
 	rm -f $(LIBDIR)/libSDL-1.2.so.$(OURVER) $(LIBDIR)/libSDL2-2.0.so.$(OURVER)
+	if [ -d $(B)/DirectFB2/build ]; then ninja -C $(B)/DirectFB2/build uninstall; fi
 	ldconfig
 	@ls -l $(LIBDIR)/libSDL-1.2.so.0 $(LIBDIR)/libSDL2-2.0.so.0 2>/dev/null || true
 
 clean:
 	rm -rf $(B)
 
-.PHONY: all deps install install-sdl2 uninstall clean
+.PHONY: all deps install uninstall clean

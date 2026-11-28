@@ -1,6 +1,6 @@
 # DirectFB settings for SDL 2 programs on the T1000LE: draw on the framebuffer
-# that t1kfb mirrors to the LCD, at its current mode, with no mouse cursor.
+# (/dev/fb0, the default device) that t1kfb mirrors to the LCD, at its
+# current mode, with no mouse cursor. Without system=fbdev, DirectFB2 picks
+# DRM/KMS when /dev/dri/card0 is writable, which t1kfb can't see.
 system=fbdev
-fbdev=/dev/fb0
 no-cursor
-no-vt-switch
