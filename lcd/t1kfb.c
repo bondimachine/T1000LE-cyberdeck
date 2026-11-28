@@ -439,38 +439,74 @@ static bool load_pbm(const char *path) {
     return true;
 }
 
-/* Linux framebuffer (fbcon console, or X11 on the fbdev driver). */
+/* Linux framebuffer (fbcon console, X11 on the fbdev driver, or an SDL 1.2
+ * fbcon program such as DOSBox). Programs like SDL can change the mode
+ * (depth, panning offset, even the size) while we run, so the mode is read
+ * again before every frame and the mapping is redone when it changes size. */
 static struct {
+    int fd;
     uint8_t *mem;
+    size_t mem_len;
     struct fb_var_screeninfo v;
     struct fb_fix_screeninfo f;
-} fbs;
+    uint8_t pal[256]; /* luma of each palette entry, for 8 bpp */
+    bool ok;          /* current mode can be read */
+} fbs = {.fd = -1};
+
+static void fb_describe(const char *why) {
+    fprintf(stderr, "framebuffer %s: %ux%u %ubpp%s\n", why, fbs.v.xres, fbs.v.yres,
+            fbs.v.bits_per_pixel, fbs.ok ? "" : " (unsupported, keeping the last image)");
+    if (fbs.ok && (fbs.v.xres < (unsigned)(cfg.width * cfg.fb_scale) ||
+                   fbs.v.yres < (unsigned)(cfg.height * cfg.fb_scale)))
+        fprintf(stderr, "warning: framebuffer is smaller than the panel; the rest stays blank\n");
+}
+
+/* Re-read the mode; returns false if it can't be shown right now. */
+static bool fb_refresh(bool first) {
+    struct fb_var_screeninfo v;
+    struct fb_fix_screeninfo f;
+    if (ioctl(fbs.fd, FBIOGET_VSCREENINFO, &v) || ioctl(fbs.fd, FBIOGET_FSCREENINFO, &f)) {
+        if (first) perror("FBIOGET_*SCREENINFO");
+        return fbs.ok = false;
+    }
+    bool changed = first || v.xres != fbs.v.xres || v.yres != fbs.v.yres ||
+                   v.bits_per_pixel != fbs.v.bits_per_pixel || f.line_length != fbs.f.line_length;
+    if (first || !fbs.mem || f.smem_len != fbs.mem_len) {
+        if (fbs.mem) munmap(fbs.mem, fbs.mem_len);
+        fbs.mem_len = f.smem_len;
+        fbs.mem = mmap(NULL, fbs.mem_len, PROT_READ, MAP_SHARED, fbs.fd, 0);
+        if (fbs.mem == MAP_FAILED) {
+            perror("mmap framebuffer");
+            fbs.mem = NULL;
+            return fbs.ok = false;
+        }
+    }
+    fbs.v = v;
+    fbs.f = f;
+    unsigned bpp = v.bits_per_pixel;
+    fbs.ok = (bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32) &&
+             (size_t)(v.yoffset + v.yres) * f.line_length <= fbs.mem_len;
+    if (fbs.ok && bpp == 8) {
+        /* Palette mode (SDL in 8 bpp): look up each index's colour. */
+        uint16_t r[256], g[256], b[256];
+        struct fb_cmap cm = {.start = 0, .len = 256, .red = r, .green = g, .blue = b};
+        if (ioctl(fbs.fd, FBIOGETCMAP, &cm))
+            for (int i = 0; i < 256; i++) fbs.pal[i] = (uint8_t)i; /* treat as grey */
+        else
+            for (int i = 0; i < 256; i++)
+                fbs.pal[i] = (uint8_t)(((r[i] >> 8) * 77 + (g[i] >> 8) * 150 + (b[i] >> 8) * 29) >> 8);
+    }
+    if (changed) fb_describe(first ? "opened" : "mode changed");
+    return fbs.ok;
+}
 
 static bool fb_open(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
+    fbs.fd = open(path, O_RDONLY);
+    if (fbs.fd < 0) {
         perror(path);
         return false;
     }
-    if (ioctl(fd, FBIOGET_VSCREENINFO, &fbs.v) || ioctl(fd, FBIOGET_FSCREENINFO, &fbs.f)) {
-        perror("FBIOGET_*SCREENINFO");
-        close(fd);
-        return false;
-    }
-    fbs.mem = mmap(NULL, fbs.f.smem_len, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (fbs.mem == MAP_FAILED) {
-        perror("mmap framebuffer");
-        return false;
-    }
-    if (fbs.v.bits_per_pixel != 16 && fbs.v.bits_per_pixel != 24 && fbs.v.bits_per_pixel != 32) {
-        fprintf(stderr, "%s: unsupported %u bpp\n", path, fbs.v.bits_per_pixel);
-        return false;
-    }
-    fprintf(stderr, "%s: %ux%u %ubpp\n", path, fbs.v.xres, fbs.v.yres, fbs.v.bits_per_pixel);
-    if (fbs.v.xres < (unsigned)(cfg.width * cfg.fb_scale) ||
-        fbs.v.yres < (unsigned)(cfg.height * cfg.fb_scale))
-        fprintf(stderr, "warning: framebuffer is smaller than the panel; the rest stays blank\n");
+    if (!fb_refresh(true) && !fbs.mem) return false;
     return true;
 }
 
@@ -491,6 +527,7 @@ static void fb_render(void) {
     static uint8_t *rowbuf;
     static uint32_t *sum;
     static unsigned cap_span, cap_w;
+    if (!fb_refresh(false)) return; /* keep showing the previous image */
     const int s = cfg.fb_scale, W = cfg.width;
     const unsigned bpp = fbs.v.bits_per_pixel / 8;
     const unsigned span = (unsigned)(W * s); /* source pixels per output row */
@@ -520,10 +557,14 @@ static void fb_render(void) {
                 unsigned l = 255; /* outside the framebuffer: blank */
                 if (i < n) {
                     const uint8_t *p = rowbuf + (size_t)i * bpp;
-                    uint32_t px = 0;
-                    for (unsigned b = 0; b < bpp; b++) px |= (uint32_t)p[b] << (8 * b);
-                    l = (chan8(px, &fbs.v.red) * 77 + chan8(px, &fbs.v.green) * 150 +
-                         chan8(px, &fbs.v.blue) * 29) >> 8;
+                    if (bpp == 1) {
+                        l = fbs.pal[*p];
+                    } else {
+                        uint32_t px = 0;
+                        for (unsigned b = 0; b < bpp; b++) px |= (uint32_t)p[b] << (8 * b);
+                        l = (chan8(px, &fbs.v.red) * 77 + chan8(px, &fbs.v.green) * 150 +
+                             chan8(px, &fbs.v.blue) * 29) >> 8;
+                    }
                 }
                 sum[i / (unsigned)s] += l;
             }

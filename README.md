@@ -18,6 +18,9 @@ Raspberry Pi 3/4 ──GPIO via SMI + DMA (3.3V, direct)──► PJ7  LCD (640x
 - `keyboard/`: Pico firmware (pico-sdk + TinyUSB). The Pico shows up as a
   standard USB boot keyboard, plus a serial port that logs matrix events.
 - `tools/map_keys.py`: press each key when asked; it writes `keyboard/src/keymap.h`.
+- `sdl/`: replaces the system SDL 1.2 and SDL 2 with builds that draw into
+  `/dev/fb0`, so the packaged `dosbox` and `dosbox-x` run on the LCD with no X
+  (section 6).
 
 > **Known:** PVBL (pin 1, thick wire, returning on pin 2) is the backlight's
 > **power supply**, not a logic signal. VEE is −22 V.
@@ -272,7 +275,8 @@ Go step by step. Stop at the first thing that looks wrong.
    There is no AC ("M") signal on the connector, so the panel must generate
    it internally. The driver turns the backlight (PVBL) on together with VEE,
    after the warm-up frames, and off first on shutdown.
-5. **Real output.** Run `sudo ./t1kfb --source fb --dither`.
+5. **Real output.** Run `sudo ./t1kfb --source fb --dither`. For DOS
+   programs, see section 6.
 
 Other test patterns: `checker`, `border`, `halves`, `hlines`, `vlines`,
 `diag`, `all`, `none`. `--source pbm:image.pbm` shows a 1-bit image.
@@ -301,3 +305,86 @@ Any serial terminal on that port shows `down SC3 RTN5`-style events, which
 helps when debugging the wiring. Keyboards without diodes can produce
 "ghost" keys. The firmware ignores ambiguous 3-key rectangles instead of
 reporting phantom keys.
+
+## 6. DOSBox (and other SDL programs) on the LCD, no X
+
+`t1kfb --source fb` mirrors `/dev/fb0`, so a program only has to draw there.
+The distro's SDL libraries don't:
+
+- The packaged `dosbox` uses SDL 1.2. On newer Raspberry Pi OS that's
+  sdl12-compat, which runs on SDL 2.
+- SDL 2 (used by the packaged `dosbox-x`) draws through KMS/DRM, which
+  bypasses `/dev/fb0`. Its DirectFB driver can draw to `/dev/fb0`, but
+  distro builds leave it out.
+
+`sudo make install` in `sdl/` replaces the system libraries with builds
+that do:
+
+- SDL 1.2 with only its `fbcon` driver, which draws to `/dev/fb0` and reads
+  the keyboard from the console.
+- SDL 2 with only its DirectFB driver, using DirectFB's fbdev backend
+  (settings in `/etc/directfbrc`). This needs the distro's
+  `libdirectfb-dev`. If your release doesn't have it, only SDL 1.2 is
+  replaced, with a warning.
+
+Both leave out X11, Wayland and KMS, so after this every SDL program on the
+Pi draws to the framebuffer, with nothing to configure per program.
+
+How it replaces them: each library goes into the system library directory
+(`/usr/lib/aarch64-linux-gnu` or similar) as, for example,
+`libSDL2-2.0.so.99.0.0`. `ldconfig` points `libSDL2-2.0.so.0` at the
+highest version, which is ours. Nothing from the packages is deleted, and
+apt upgrades of SDL keep ours because their `ldconfig` run picks it again.
+The install checks that both links point at the new files.
+
+On the Pi:
+
+```bash
+sudo apt install dosbox dosbox-x
+```
+
+```bash
+cd sdl && sudo make install
+```
+
+It installs the build dependencies, fetches and builds both libraries, and
+replaces the system ones. Run it again any time to reinstall; it only
+rebuilds what changed. `make clean` forces a full rebuild, and
+`sudo make uninstall` goes back to the distro's libraries.
+
+Create `~/dos` and put your DOS programs there. Then, from the Pi's own
+console, typing on the T1000LE keyboard:
+
+```bash
+dosbox -conf ~/t1100le/sdl/t1k-dosbox.conf
+```
+
+(adjust the path to where this repo is), or the same with `dosbox-x`.
+[`sdl/t1k-dosbox.conf`](sdl/t1k-dosbox.conf) mounts `~/dos` as `C:`. You
+can also copy its settings into your own `~/.dosbox` config.
+
+- **Run it from the console, not over SSH.** The keyboard is read from the
+  active virtual terminal. From SSH, start it on the console with
+  `sudo openvt -s -w -- dosbox ...`. That runs as root, so `~/dos` is then
+  `/root/dos`.
+- **Permissions:** a normal user needs the `video` group for `/dev/fb0`.
+  DirectFB (SDL 2) also reads the keyboard from `/dev/input`, which needs the
+  `input` group. The default user on Raspberry Pi OS has both.
+- **Settings in `t1k-dosbox.conf`:**
+  - The framebuffer has to be 640×400 (section 3), and
+    `fullresolution=640x400` must match `fbset`.
+  - `scaler=normal2x` doubles 320×200 games to exactly 640×400.
+  - If a mode is cropped or the program exits with a video mode error, try
+    `machine=ega`, which every mode fits. Games that need VGA won't run
+    there.
+- **Speed:** on 64-bit Raspberry Pi OS the packaged `dosbox` (0.74) has no
+  dynamic CPU core for AArch64, so heavier games are slow. Try `dosbox-x`
+  for those.
+- **DirectFB options** (mode, depth, and so on) go in `/etc/directfbrc`.
+  The install doesn't overwrite an existing one.
+- **Grey levels:** most games use colour. On the 1-bit panel, start `t1kfb`
+  with `--dither`, or tune `--threshold`. `t1kfb` keeps up if a program
+  switches the framebuffer to 8 bpp (palette) or another depth while it
+  runs; the log shows each mode change.
+- **Lag:** `t1kfb` samples the framebuffer 30 times a second. For games,
+  `--conv-hz 60` is smoother, at the cost of more CPU.

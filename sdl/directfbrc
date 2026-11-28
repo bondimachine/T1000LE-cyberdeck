@@ -1,0 +1,6 @@
+# DirectFB settings for SDL 2 programs on the T1000LE: draw on the framebuffer
+# that t1kfb mirrors to the LCD, at its current mode, with no mouse cursor.
+system=fbdev
+fbdev=/dev/fb0
+no-cursor
+no-vt-switch
