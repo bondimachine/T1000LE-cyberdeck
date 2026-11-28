@@ -293,7 +293,8 @@ Go step by step. Stop at the first thing that looks wrong.
    programs, see section 6.
 
 Other test patterns: `checker`, `border`, `halves`, `hlines`, `vlines`,
-`diag`, `all`, `none`. `--source pbm:image.pbm` shows a 1-bit image.
+`diag`, `grey` (dither levels in 17 bands, to check how the panel shows
+dithering), `all`, `none`. `--source pbm:image.pbm` shows a 1-bit image.
 
 ## 5. Keyboard firmware
 

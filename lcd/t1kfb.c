@@ -361,8 +361,11 @@ static void pack(uint8_t *out) {
     }
 }
 
-static const char *patterns[] = {"calib", "checker", "border", "halves", "hlines",
-                                 "vlines", "diag",    "all",    "none",   NULL};
+static const char *patterns[] = {"calib", "checker", "border", "halves", "hlines", "vlines",
+                                 "diag",  "grey",    "all",    "none",   NULL};
+
+/* 4x4 ordered-dither thresholds, used by --dither and test:grey. */
+static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
 
 static bool render_test(const char *name) {
     const int W = cfg.width, H = cfg.height;
@@ -382,6 +385,10 @@ static bool render_test(const char *name) {
                 v = x % 4 == 0;
             else if (!strcmp(name, "diag"))
                 v = (x + y) % 16 == 0;
+            else if (!strcmp(name, "grey"))
+                /* 17 vertical bands, from clear to dark through every dither
+                 * level; band 8 (middle) is a 1-pixel checkerboard. */
+                v = edge || bayer[y & 3][x & 3] < x * 17 / W;
             else if (!strcmp(name, "all"))
                 v = true;
             else if (!strcmp(name, "none"))
@@ -528,7 +535,6 @@ static inline unsigned chan8(uint32_t px, const struct fb_bitfield *bf) {
  * work happens there. Reading it pixel by pixel stalled the scan thread.
  */
 static void fb_render(void) {
-    static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
     static uint8_t *rowbuf;
     static uint32_t *sum;
     static unsigned cap_span, cap_w;
