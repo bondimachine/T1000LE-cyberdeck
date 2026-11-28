@@ -210,6 +210,20 @@ driver (`xserver-xorg-video-fbdev`). Wayland compositors render outside
 `/dev/fb0`, so they won't appear yet. That would need a DRM capture source.
 
 Run at boot once everything works: `sudo make install && sudo systemctl enable --now t1kfb`.
+Put your options (such as `--dither`) in the `ExecStart=` line of
+`lcd/t1kfb.service` before installing.
+
+**Inverting colours while it runs:** `make install` also installs
+`t1kfb-invert`:
+
+```bash
+sudo t1kfb-invert toggle
+```
+
+It also takes `on`, `off` and `status`. The driver picks it up within half a
+second, with no restart, and the choice survives reboots. It works by
+creating or removing `/etc/t1kfb/invert`, which `t1kfb` checks; use
+`--invert-file` to change that path, or `--invert-file ""` to turn it off.
 
 ## 4. LCD bring-up procedure
 

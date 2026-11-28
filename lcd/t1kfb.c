@@ -80,7 +80,9 @@ static struct {
     int fb_xoff, fb_yoff, fb_scale;
     int conv_hz;
     bool stats;
+    const char *invert_file;
 } cfg = {
+    .invert_file = "/etc/t1kfb/invert",
     .engine = ENGINE_SMI,
     .smi_tick_ns = 100,
     .smi_tpc = 3,
@@ -534,6 +536,25 @@ static void fb_render(void) {
     }
 }
 
+/* ------------------------------------------------------- runtime invert */
+
+/* Colours are inverted while --invert-file exists (XOR with --invert), so a
+ * running service can be switched with `sudo t1kfb-invert on|off|toggle`.
+ * Checked twice a second; returns true when the setting just changed. */
+static bool invert_base;
+
+static bool poll_invert_file(void) {
+    static uint64_t next;
+    uint64_t t = now_ns();
+    if (!cfg.invert_file[0] || t < next) return false;
+    next = t + 500000000ull;
+    bool want = invert_base ^ (access(cfg.invert_file, F_OK) == 0);
+    if (want == cfg.invert) return false;
+    cfg.invert = want;
+    fprintf(stderr, "colours %s\n", want ? "inverted" : "normal");
+    return true;
+}
+
 /* --------------------------------------------------------------- main */
 
 static void on_signal(int sig) {
@@ -575,7 +596,9 @@ static void usage(void) {
         "  --fb-offset X,Y     top-left of the region read from the framebuffer\n"
         "  --fb-scale N        downscale the framebuffer by N (box filter)\n"
         "  --conv-hz N         framebuffer sampling rate (default 30)\n"
-        "  --stats             print refresh statistics every 5 s\n");
+        "  --stats             print refresh statistics every 5 s\n"
+        "  --invert-file PATH  invert colours while PATH exists, checked twice a second\n"
+        "                      (default /etc/t1kfb/invert, \"\" to disable; see t1kfb-invert)\n");
 }
 
 static int parse_enum(const char *s, const char *const *names) {
@@ -643,8 +666,9 @@ static int run_smi(bool fb_source) {
     bool vee_on = false;
     unsigned swaps = 0, swap_fail = 0;
     while (!atomic_load(&stop_requested)) {
-        if (fb_source) {
-            fb_render();
+        bool inv_changed = poll_invert_file();
+        if (fb_source || inv_changed) {
+            if (fb_source) fb_render();
             pack(packed);
             if (smi_show(packed))
                 swap_fail++;
@@ -689,7 +713,7 @@ int main(int argc, char **argv) {
         {"threshold", 1, 0, 't'}, {"fb-offset", 1, 0, 'o'}, {"fb-scale", 1, 0, 'x'},
         {"conv-hz", 1, 0, 'z'},   {"stats", 0, 0, 'T'},     {"help", 0, 0, 'h'},
         {"engine", 1, 0, 'E'},    {"smi-tick-ns", 1, 0, 'k'}, {"smi-clock-ticks", 1, 0, 'K'},
-        {"smi-lp-ticks", 1, 0, 'P'}, {"dma-chan", 1, 0, 'D'},
+        {"smi-lp-ticks", 1, 0, 'P'}, {"dma-chan", 1, 0, 'D'}, {"invert-file", 1, 0, 'I'},
         {0, 0, 0, 0}};
     static const char *engine_names[] = {"smi", "bitbang", NULL};
     int o;
@@ -723,6 +747,7 @@ int main(int argc, char **argv) {
         case 'K': cfg.smi_tpc = atoi(optarg); break;
         case 'P': cfg.smi_lp_ticks = atoi(optarg); break;
         case 'D': cfg.dma_chan = atoi(optarg); break;
+        case 'I': cfg.invert_file = optarg; break;
         default: usage(); return o == 'h' ? 0 : 2;
         }
     }
@@ -733,6 +758,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "invalid option values\n");
         return 2;
     }
+    invert_base = cfg.invert;
+    poll_invert_file(); /* apply the flag file before the first frame */
     half = cfg.height / 2;
     clocks = cfg.width / 4;
     if (cfg.fp_line < 0 || cfg.fp_line >= half) {
@@ -797,8 +824,9 @@ int main(int argc, char **argv) {
 
     uint64_t last_stats = now_ns(), last_frames = 0;
     while (!atomic_load(&stop_requested)) {
-        if (kind == SRC_FB) {
-            fb_render();
+        bool inv_changed = poll_invert_file();
+        if (kind == SRC_FB || inv_changed) {
+            if (kind == SRC_FB) fb_render();
             pack(frames[tb_writer]);
             tb_publish();
         }

@@ -6,6 +6,7 @@ t1kfb: t1kfb.c smi.c smi.h pins.h
 
 install: t1kfb
 	install -m 755 t1kfb /usr/local/bin/t1kfb
+	install -m 755 t1kfb-invert /usr/local/bin/t1kfb-invert
 	install -m 644 t1kfb.service /etc/systemd/system/t1kfb.service
 	systemctl daemon-reload
 

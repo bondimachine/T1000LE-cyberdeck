@@ -1,0 +1,24 @@
+#!/bin/sh
+# Switch the T1000LE LCD between normal and inverted colours.
+# The running t1kfb picks it up within half a second, and the setting
+# survives reboots (it's just a flag file that t1kfb checks).
+#
+#   sudo t1kfb-invert on | off | toggle     (default: toggle)
+#   t1kfb-invert status
+set -e
+F=/etc/t1kfb/invert
+
+case "${1:-toggle}" in
+on) mkdir -p "$(dirname "$F")" && touch "$F" ;;
+off) rm -f "$F" ;;
+toggle)
+    if [ -e "$F" ]; then rm -f "$F"; else mkdir -p "$(dirname "$F")" && touch "$F"; fi
+    ;;
+status) ;;
+*)
+    echo "usage: t1kfb-invert [on|off|toggle|status]" >&2
+    exit 2
+    ;;
+esac
+
+if [ -e "$F" ]; then echo inverted; else echo normal; fi
