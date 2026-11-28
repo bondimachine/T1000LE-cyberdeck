@@ -1,12 +1,18 @@
 #!/bin/sh
-# Switch the T1000LE LCD between normal and inverted colours.
+# Switch a runtime setting of the T1000LE LCD driver. Installed twice:
+#   t1kfb-invert   normal / inverted colours
+#   t1kfb-dither   threshold / ordered dithering (framebuffer source)
 # The running t1kfb picks it up within half a second, and the setting
-# survives reboots (it's just a flag file that t1kfb checks).
+# survives reboots (it's just a flag file that t1kfb checks; the flag
+# flips whatever --invert / --dither say on the command line).
 #
 #   sudo t1kfb-invert on | off | toggle     (default: toggle)
 #   t1kfb-invert status
 set -e
-F=/etc/t1kfb/invert
+case "$(basename "$0")" in
+*dither*) F=/etc/t1kfb/dither OFF=threshold ON=dithered ;;
+*) F=/etc/t1kfb/invert OFF=normal ON=inverted ;;
+esac
 
 case "${1:-toggle}" in
 on) mkdir -p "$(dirname "$F")" && touch "$F" ;;
@@ -16,9 +22,9 @@ toggle)
     ;;
 status) ;;
 *)
-    echo "usage: t1kfb-invert [on|off|toggle|status]" >&2
+    echo "usage: $(basename "$0") [on|off|toggle|status]" >&2
     exit 2
     ;;
 esac
 
-if [ -e "$F" ]; then echo inverted; else echo normal; fi
+if [ -e "$F" ]; then echo "$ON"; else echo "$OFF"; fi

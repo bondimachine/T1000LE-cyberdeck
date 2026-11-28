@@ -1,13 +1,20 @@
 [Unit]
-Description=Toshiba T1000LE LCD driver (GPIO bit-bang)
-After=local-fs.target
+Description=Toshiba T1000LE LCD driver
+# Start as early as possible: everything t1kfb needs (/dev/fb0, /dev/gpiomem,
+# /dev/vcio, /dev/mem, the root filesystem) exists before systemd starts, so
+# skip the default dependency on basic.target and run alongside early boot.
+# The framebuffer already holds the boot messages, so they show up at once.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=sysinit.target shutdown.target
 
 [Service]
-# Adjust options once the panel is verified with test patterns.
+# Put your options here (e.g. --invert, --dither); the flag files from
+# t1kfb-invert / t1kfb-dither flip them at runtime.
 ExecStart=/usr/local/bin/t1kfb --source fb:/dev/fb0 --cpu 3
-Restart=on-failure
-RestartSec=2
+Restart=always
+RestartSec=1
 Nice=-20
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target

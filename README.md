@@ -216,17 +216,31 @@ Run at boot once everything works: `sudo make install && sudo systemctl enable -
 Put your options (such as `--dither`) in the `ExecStart=` line of
 `lcd/t1kfb.service` before installing.
 
-**Inverting colours while it runs:** `make install` also installs
-`t1kfb-invert`:
+The service starts as early as systemd allows (`DefaultDependencies=no`,
+part of `sysinit.target`), not after the rest of the system. Everything it
+needs (`/dev/fb0`, `/dev/gpiomem`, `/dev/vcio`) already exists at that point.
+The framebuffer has been collecting kernel messages since boot, so they appear
+as soon as the panel lights up. Before that, only the firmware and the kernel
+are running, about 3-5 s on a Pi 3, and nothing can drive the panel yet.
+`systemd-analyze critical-chain t1kfb.service` shows when it started.
+
+**Inverting colours or switching dithering while it runs:** `make install`
+also installs `t1kfb-invert` and `t1kfb-dither`:
 
 ```bash
 sudo t1kfb-invert toggle
 ```
 
-It also takes `on`, `off` and `status`. The driver picks it up within half a
-second, with no restart, and the choice survives reboots. It works by
-creating or removing `/etc/t1kfb/invert`, which `t1kfb` checks; use
-`--invert-file` to change that path, or `--invert-file ""` to turn it off.
+```bash
+sudo t1kfb-dither toggle
+```
+
+Both take `on`, `off`, `toggle` and `status`. The driver picks the change up
+within half a second, with no restart, and the choice survives reboots. They
+work by creating or removing `/etc/t1kfb/invert` and `/etc/t1kfb/dither`,
+which `t1kfb` checks; each flag flips whatever `--invert` / `--dither` say on
+the command line. Use `--invert-file` / `--dither-file` to change those paths,
+or pass `""` to turn the check off.
 
 ## 4. LCD bring-up procedure
 
