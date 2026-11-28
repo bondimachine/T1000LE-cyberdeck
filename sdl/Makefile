@@ -61,6 +61,8 @@ $(B)/sdl12.stamp: | $(B)/SDL-1.2
 
 # --- DirectFB: the distro's, or DirectFB2 built from source ----------------
 # fluxcomp is only needed to build DirectFB2; it stays in the build tree.
+# DirectFB2's NEON code is 32-bit ARM assembly and doesn't build on aarch64,
+# hence -Dneon=false (the plain C code is used instead).
 $(B)/flux:
 	mkdir -p $(B)
 	git clone --depth 1 https://github.com/deniskropp/flux.git $@
@@ -81,7 +83,7 @@ $(B)/directfb.stamp:
 	else \
 	    $(MAKE) $(B)/fluxcomp.stamp $(B)/DirectFB2 && \
 	    meson setup --wipe $(B)/DirectFB2/build $(B)/DirectFB2 \
-	        -Dprefix=$(DFB_PREFIX) -Dfbdev=true -Dlinux_input=true \
+	        -Dprefix=$(DFB_PREFIX) -Dfbdev=true -Dlinux_input=true -Dneon=false \
 	        -Dconstructors=true -Dfluxcomp=$(abspath $(B))/tools/bin/fluxcomp && \
 	    meson compile -C $(B)/DirectFB2/build && \
 	    meson install -C $(B)/DirectFB2/build && ldconfig && \
