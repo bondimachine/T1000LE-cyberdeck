@@ -1,0 +1,33 @@
+diff --git a/src/video/fbcon/SDL_fbvideo.c b/src/video/fbcon/SDL_fbvideo.c
+index ba9eb25..ed4feea 100644
+--- a/src/video/fbcon/SDL_fbvideo.c
++++ b/src/video/fbcon/SDL_fbvideo.c
+@@ -1134,6 +1134,28 @@ static SDL_Surface *FB_SetVideoMode(_THIS, SDL_Surface *current,
+ 		return(NULL);
+ 	}
+ 
++	/* Some drivers (the Raspberry Pi firmware framebuffer, bcm2708_fb)
++	   allocate a new buffer on every FBIOPUT_VSCREENINFO, even for the
++	   same mode. The old mapping then points at memory that is no longer
++	   shown, and the screen stays black. So map the framebuffer again. */
++	if ( mapped_mem ) {
++		long pagesize = sysconf(_SC_PAGESIZE);
++		char *new_mem;
++		int new_offset = (int)(((long)finfo.smem_start) -
++		                 (((long)finfo.smem_start)&~(pagesize-1)));
++		int new_len = finfo.smem_len+new_offset;
++		new_mem = do_mmap(NULL, new_len,
++		                  PROT_READ|PROT_WRITE, MAP_SHARED, console_fd, 0);
++		if ( new_mem == (char *)-1 ) {
++			SDL_SetError("Unable to memory map the video hardware");
++			return(NULL);
++		}
++		munmap(mapped_mem, mapped_memlen);
++		mapped_mem = new_mem;
++		mapped_offset = new_offset;
++		mapped_memlen = new_len;
++	}
++
+ 	/* Save hardware palette, if needed */
+ 	FB_SavePalette(this, &finfo, &vinfo);
+ 

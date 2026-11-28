@@ -48,7 +48,15 @@ $(B)/SDL-1.2:
 	mkdir -p $(B)
 	git clone --depth 1 https://github.com/libsdl-org/SDL-1.2.git $@
 
-$(B)/sdl12.stamp: | $(B)/SDL-1.2
+# patches/sdl12-fbcon-remap.patch: the Pi firmware framebuffer moves its
+# buffer on every mode set, so SDL must map it again (otherwise: black screen).
+SDL12_PATCHES := $(wildcard patches/sdl12-*.patch)
+
+$(B)/sdl12.stamp: $(SDL12_PATCHES) | $(B)/SDL-1.2
+	for p in $(SDL12_PATCHES); do \
+	    git -C $(B)/SDL-1.2 apply --reverse --check $(abspath $$p) 2>/dev/null || \
+	    git -C $(B)/SDL-1.2 apply $(abspath $$p) || exit 1; \
+	done
 	cd $(B)/SDL-1.2 && ./configure --prefix=$(STAGE) --enable-shared --disable-static \
 	    --enable-video-fbcon --disable-video-x11 --disable-video-directfb \
 	    --disable-video-opengl --disable-video-dga \

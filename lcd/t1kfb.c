@@ -471,7 +471,10 @@ static bool fb_refresh(bool first) {
     }
     bool changed = first || v.xres != fbs.v.xres || v.yres != fbs.v.yres ||
                    v.bits_per_pixel != fbs.v.bits_per_pixel || f.line_length != fbs.f.line_length;
-    if (first || !fbs.mem || f.smem_len != fbs.mem_len) {
+    /* The Pi firmware framebuffer (bcm2708_fb) allocates a new buffer on
+     * every mode set, even an identical one, so a changed smem_start means
+     * the old mapping no longer shows the screen. */
+    if (first || !fbs.mem || f.smem_len != fbs.mem_len || f.smem_start != fbs.f.smem_start) {
         if (fbs.mem) munmap(fbs.mem, fbs.mem_len);
         fbs.mem_len = f.smem_len;
         fbs.mem = mmap(NULL, fbs.mem_len, PROT_READ, MAP_SHARED, fbs.fd, 0);
