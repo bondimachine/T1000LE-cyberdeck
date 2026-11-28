@@ -1,15 +1,20 @@
-# T1000LE cyberdeck: keep the LCD and keyboard, add a Raspberry Pi 4
+# T1000LE cyberdeck: keep the LCD and keyboard, add a Raspberry Pi
 
 ```
-Raspberry Pi 4 ──GPIO (3.3V, direct)──► PJ7  LCD (640x400 dual-scan STN)
+Raspberry Pi 3/4 ──GPIO via SMI + DMA (3.3V, direct)──► PJ7  LCD (640x400 dual-scan STN)
       │                  (clock buffer only if needed)
       │                  + switched 5V, VEE supply, VEE failsafe
       └──USB──► Pico ──► PJ8  keyboard matrix (11 scan x 8 return)
 ```
 
-- `lcd/`: `t1kfb`, a userspace driver that bit-bangs the panel from Pi GPIO,
-  the same way [hzeller/rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix)
-  drives LED panels. It mirrors `/dev/fb0` to the LCD and has test patterns.
+- `lcd/`: `t1kfb`, a userspace driver that mirrors `/dev/fb0` to the LCD and
+  has test patterns. Two engines:
+  - **`smi` (default):** a DMA channel streams a prebuilt frame into the Pi's
+    SMI parallel interface, which outputs it at a fixed rate. Refresh is done
+    in hardware, with no CPU per line, so interrupts and load don't disturb it.
+  - **`bitbang` (fallback):** a busy loop on an isolated core writes the GPIO
+    registers, the way [hzeller/rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix)
+    drives LED panels.
 - `keyboard/`: Pico firmware (pico-sdk + TinyUSB). The Pico shows up as a
   standard USB boot keyboard, plus a serial port that logs matrix events.
 - `tools/map_keys.py`: press each key when asked; it writes `keyboard/src/keymap.h`.
@@ -35,15 +40,30 @@ Raspberry Pi 4 ──GPIO (3.3V, direct)──► PJ7  LCD (640x400 dual-scan ST
 | 3 | CBLON (active low) | backlight-related, unconfirmed | 5 (29) |
 | 4 | CBLHI (active low) | probably brightness select, unconfirmed | 6 (31) |
 | 5 | N/C | | |
-| 7 | FP | frame pulse | 26 (37) |
-| 8 | LP | line latch | 25 (22) |
-| 9 | SCP | shift clock | 24 (18) |
+| 7 | FP | frame pulse | 10 (19) |
+| 8 | LP | line latch | 9 (21) |
+| 9 | SCP | shift clock | 8 (24) |
 | 11–14 | UD0–3 | upper-half data | 16, 17, 18, 19 (36, 11, 12, 35) |
 | 15 | LCD5V | panel logic 5V | via 5V switch, enable GPIO 13 (33) |
 | 16 | LCDVEE | panel bias voltage | via VEE supply, enable GPIO 12 (32) |
 | 18–21 | LD0–3 | lower-half data | 20, 21, 22, 23 (38, 40, 15, 16) |
 
-Pins are defined in `lcd/pins.h`. All must stay in GPIO 0–31.
+Pins are defined in `lcd/pins.h`. For the SMI engine, the 8 data lines plus
+SCP, LP and FP must be on GPIO 8–23 (SMI data bits), in any order. The power
+and backlight enables can be anywhere in GPIO 0–31. Both engines use the same
+wiring.
+
+### Rewiring from the earlier bit-bang layout
+
+Only the three timing wires move. Keep their series resistors with them.
+
+| Signal | PJ7 | Was (GPIO / header) | Now (GPIO / header) |
+|---|---|---|---|
+| SCP | 9 | 24 / 18 | **8 / 24** |
+| LP | 8 | 25 / 22 | **9 / 21** |
+| FP | 7 | 26 / 37 | **10 / 19** |
+
+FP also feeds the 74HCT123 VEE failsafe, so move that wire too.
 
 ### Wiring by Pi header pin
 
@@ -58,9 +78,10 @@ Pins are defined in `lcd/pins.h`. All must stay in GPIO 0–31.
 | 14 | GND | GND | PJ7-10 |
 | 15 | 22 | LD2 | PJ7-20 |
 | 16 | 23 | LD3 | PJ7-21 |
-| 18 | 24 | SCP | PJ7-9 (via 33–100 Ω) |
+| 19 | 10 | FP | PJ7-7, and the 74HCT123 failsafe input |
 | 20 | GND | GND | PJ7-17 |
-| 22 | 25 | LP | PJ7-8 (via 33–100 Ω) |
+| 21 | 9 | LP | PJ7-8 (via 33–100 Ω) |
+| 24 | 8 | SCP | PJ7-9 (via 33–100 Ω) |
 | 25 | GND | GND | PJ7-22 |
 | 29 | 5 | CBLON | PJ7-3 |
 | 31 | 6 | CBLHI | PJ7-4 |
@@ -68,7 +89,6 @@ Pins are defined in `lcd/pins.h`. All must stay in GPIO 0–31.
 | 33 | 13 | LCD5V_EN | 5V switch (NPN base via 1k) → switched 5V to PJ7-15 |
 | 35 | 19 | UD3 | PJ7-14 |
 | 36 | 16 | UD0 | PJ7-11 |
-| 37 | 26 | FP | PJ7-7, and the 74HCT123 failsafe input |
 | 38 | 20 | LD0 | PJ7-18 |
 | 40 | 21 | LD1 | PJ7-19 |
 
@@ -146,18 +166,38 @@ Pins are defined in `keyboard/src/matrix_pins.h`.
 
 ## 3. Raspberry Pi setup
 
+**SMI engine (default):**
+- **Leave SPI off.** SMI uses GPIO 8–23, and SPI0 uses GPIO 8–11. It's off
+  by default; make sure `/boot/firmware/config.txt` has no
+  `dtparam=spi=on`. Also don't load `dtoverlay=smi` (the kernel SMI driver);
+  `t1kfb` drives SMI directly.
+- **No core isolation needed.** Remove `isolcpus`, `nohz_full`, `rcu_nocbs`
+  and `irqaffinity` from `cmdline.txt`, and skip `--rt` and the
+  `sched_rt_runtime_us` change. Keep `force_turbo=1` until the SMI timing
+  is confirmed stable.
+- **Runs as root.** It maps `/dev/mem` and allocates GPU memory through
+  `/dev/vcio`.
+- **DMA channel 10** is the default (the same one rpi_ws281x uses as safe).
+  If startup reports a DMA error, try another with `--dma-chan`.
+- **Frame buffer:** to show `/dev/fb0` at 640×400, see the framebuffer notes
+  below.
+
+**Bitbang engine (`--engine bitbang`)** additionally needs core 3 isolated.
 Add to the end of the single line in `/boot/firmware/cmdline.txt`:
 
 ```
-isolcpus=3 nohz_full=3 rcu_nocbs=3 video=HDMI-A-1:640x400@70D
+isolcpus=3 rcu_nocbs=3 irqaffinity=0-2
 ```
 
-- `isolcpus` and friends keep Linux off core 3, so the scan thread runs
-  undisturbed.
-- `video=...D` forces a 640×400 framebuffer even with no monitor attached.
-  That gives an 80×25 text console with the default 8×16 font. Check the
-  result with `fbset`. If you end up with a different size, `--fb-offset`
-  and `--fb-scale` pick the region to show.
+and run with `--rt` after `sudo sysctl kernel.sched_rt_runtime_us=-1`.
+
+**Framebuffer size:** `video=HDMI-A-1:640x400@70D` in `cmdline.txt` forces a
+640×400 framebuffer with KMS. If that falls back to another size, the legacy
+framebuffer is more reliable: comment out `dtoverlay=vc4-kms-v3d` in
+`config.txt` and add `hdmi_force_hotplug=1`, `framebuffer_width=640` and
+`framebuffer_height=400`. Either way you get an 80×25 text console with the
+default 8×16 font. Check with `fbset`. If the size differs, `--fb-offset` and
+`--fb-scale` pick the region to show.
 
 Build and run on the Pi:
 
@@ -175,14 +215,19 @@ Run at boot once everything works: `sudo make install && sudo systemctl enable -
 
 Go step by step. Stop at the first thing that looks wrong.
 
-1. **Scope only, no panel.** Run `sudo ./t1kfb --no-vee --stats` and check:
-   - SCP, about 2.2 MHz in bursts
-   - LP, 14 kHz
-   - FP, 70 Hz
-   - "overruns 0" in the stats
+1. **Scope or meter only, no panel.** Run `sudo ./t1kfb --no-vee --stats`.
+   - **SMI engine:** the startup line prints the tick length, the SCP
+     frequency, the actual refresh rate, and how much of each line the shift
+     uses. With the defaults (100 ns tick, 3 ticks per clock) that's SCP
+     3.3 MHz and 70 Hz. If your meter has a frequency mode, FP (PJ7-7)
+     should read the printed fps and LP the fps × 200. That confirms the SMI
+     clock is what the driver assumes.
+   - **Bitbang engine:** SCP about 2.2 MHz in bursts, LP 14 kHz, FP 70 Hz,
+     and "overruns 0" in the stats.
 
    If SCP edges ring or look rounded at the panel end of the ribbon, add the
-   series resistors and/or raise `--slowdown`.
+   series resistors and/or slow it down: `--smi-tick-ns` (SMI) or
+   `--slowdown` (bitbang).
 2. **Panel connected, VEE supply disconnected.** Check that the logic current
    on LCD5V is sane: a few tens of mA.
 3. **Connect VEE at minimal magnitude.** Run `sudo ./t1kfb --source test:calib`
@@ -196,8 +241,17 @@ Go step by step. Stop at the first thing that looks wrong.
    | Image is shifted vertically by a line or wrapped | `--fp-line 1` (or 199) |
    | Dark and clear are swapped | `--invert` |
    | Upper and lower halves look swapped | `test:halves` shows which half is which; swap UD/LD in `pins.h` |
-   | Smeared, shifted or jittering rows | `--slowdown 16`; if that fixes it, the 3.3V clocks are marginal: add series resistors or the clock buffer |
-   | Flicker | raise `--fps`, try `--rt` |
+   | Smeared, shifted or jittering rows | slow the clock: `--smi-tick-ns 200` (SMI) or `--slowdown 16` (bitbang). If that fixes it, the 3.3V clocks are marginal: add series resistors or the clock buffer |
+   | Random dark rows (bitbang) | the scan thread was interrupted: see the bitbang setup, or use the SMI engine |
+   | Flicker | raise `--fps` |
+   | SMI: "shifting it takes ... ticks" error at startup | the clock is too slow for that refresh rate: lower `--smi-tick-ns` or `--fps` |
+
+   **SMI speed tuning:** `--smi-tick-ns` sets the SCP speed. The SCP high
+   time is one tick, and a clock is 3 ticks. Your panel worked with bitbang
+   `--slowdown 6`, which on a Pi 3 is roughly 60 ns high, so the 100 ns
+   default has margin. Lower it until the image breaks, then go back up.
+   `--smi-clock-ticks 2` makes a clock 2 ticks by changing data on the
+   rising edge. That only works if the panel latches on the falling edge.
    | Panel shows nothing but timing is right | check VEE is actually reaching PJ7-16 |
    | Image readable but no backlight | `--backlight high`; check the inverter's power |
 

@@ -1,9 +1,12 @@
 /*
  * t1kfb - drive the Toshiba T1000LE dual-scan STN panel from Raspberry Pi GPIO.
  *
- * Same idea as hzeller/rpi-rgb-led-matrix: the GPIO registers are mmap()ed
- * from /dev/gpiomem and a busy-looping thread, pinned to an isolated CPU core,
- * clocks the image out forever. No kernel driver, no PIO.
+ * Two engines:
+ *   - smi (default): DMA streams a prebuilt frame waveform into the SMI
+ *     peripheral, which outputs it at a fixed rate. Hardware timed, no CPU
+ *     per line, unaffected by interrupts. See smi.c.
+ *   - bitbang: like hzeller/rpi-rgb-led-matrix, a busy-looping thread pinned
+ *     to an isolated core writes the GPIO registers directly.
  *
  * Panel model (from the maintenance manual pinout, PJ7):
  *   - 640x400, split in an upper and a lower half (200 rows each) that are
@@ -37,6 +40,7 @@
 #include <unistd.h>
 
 #include "pins.h"
+#include "smi.h"
 
 #define BIT(p) (1u << (p))
 #define MAX_W 1024
@@ -53,8 +57,11 @@ static const int data_pins[8] = {PIN_UD0, PIN_UD1, PIN_UD2, PIN_UD3,
                                  PIN_LD0, PIN_LD1, PIN_LD2, PIN_LD3};
 
 enum backlight { BL_OFF, BL_ON, BL_HIGH };
+enum engine { ENGINE_SMI, ENGINE_BITBANG };
 
 static struct {
+    enum engine engine;
+    int smi_tick_ns, smi_tpc, smi_lp_ticks, dma_chan;
     int width, height;
     int fps;
     int slowdown;     /* each GPIO write is repeated this many times */
@@ -74,6 +81,11 @@ static struct {
     int conv_hz;
     bool stats;
 } cfg = {
+    .engine = ENGINE_SMI,
+    .smi_tick_ns = 100,
+    .smi_tpc = 3,
+    .smi_lp_ticks = 2,
+    .dma_chan = 10,
     .width = 640,
     .height = 400,
     .fps = 70,
@@ -121,8 +133,9 @@ static uint32_t all_pins_mask(void) {
            BIT(PIN_CBLON) | BIT(PIN_CBLHI) | BIT(PIN_VEE_EN) | BIT(PIN_LCD5V_EN);
 }
 
+static char model[128];
+
 static void check_board(void) {
-    char model[128] = {0};
     FILE *f = fopen("/proc/device-tree/model", "r");
     if (f) {
         if (!fgets(model, sizeof model, f)) model[0] = 0;
@@ -538,16 +551,25 @@ static void usage(void) {
         "\n"
         "  --size WxH          panel size (default 640x400)\n"
         "  --fps N             refresh rate (default 70)\n"
+        "  --engine E          smi (DMA, hardware timed; default) | bitbang (CPU loop)\n"
+        "SMI engine:\n"
+        "  --smi-tick-ns N     length of one output step (default 100)\n"
+        "  --smi-clock-ticks N 3: SCP setup/high/hold (default), 2: data changes on\n"
+        "                      the SCP rising edge (faster, needs a falling-edge panel)\n"
+        "  --smi-lp-ticks N    LP pulse width in ticks (default 2)\n"
+        "  --dma-chan N        DMA channel (default 10)\n"
+        "Bitbang engine:\n"
         "  --slowdown N        stretch each SCP high/low phase to N GPIO writes (default 4)\n"
         "  --lp-width N        LP pulse width in GPIO writes (default 8)\n"
+        "  --cpu N             core for the scan thread (default 3, isolate it with isolcpus=3)\n"
+        "  --rt                use SCHED_FIFO (set kernel.sched_rt_runtime_us=-1 too)\n"
+        "Both:\n"
         "  --fp-line N         line whose latch carries FP (default 0)\n"
         "  --lsb-first         first pixel of each group on D0 (default D3)\n"
         "  --invert            swap dark and clear pixels\n"
         "  --backlight MODE    off | on | high (default on; turned on once VEE is up)\n"
         "  --no-vee            never enable VEE (scope/timing tests)\n"
         "  --vee-delay N       frames before VEE is enabled (default 10)\n"
-        "  --cpu N             core for the scan thread (default 3, isolate it with isolcpus=3)\n"
-        "  --rt                use SCHED_FIFO (set kernel.sched_rt_runtime_us=-1 too)\n"
         "  --dither            ordered dithering for fb source (default: threshold)\n"
         "  --threshold N       luma threshold 0-255 for fb source (default 128)\n"
         "  --fb-offset X,Y     top-left of the region read from the framebuffer\n"
@@ -563,6 +585,99 @@ static int parse_enum(const char *s, const char *const *names) {
     exit(2);
 }
 
+/* ------------------------------------------------------------ SMI engine */
+
+static void fill_smi_params(struct smi_params *p) {
+    static const int pins[11] = {PIN_UD0, PIN_UD1, PIN_UD2, PIN_UD3, PIN_LD0, PIN_LD1,
+                                 PIN_LD2, PIN_LD3, PIN_SCP, PIN_LP,  PIN_FP};
+    memset(p, 0, sizeof *p);
+    p->half = half;
+    p->clocks = clocks;
+    p->fp_line = cfg.fp_line;
+    p->fps = cfg.fps;
+    p->tick_ns = cfg.smi_tick_ns;
+    p->ticks_per_clock = cfg.smi_tpc;
+    p->lp_ticks = cfg.smi_lp_ticks;
+    p->dma_chan = cfg.dma_chan;
+    p->pll_mhz = strstr(model, "Raspberry Pi 4") || strstr(model, "Compute Module 4") ? 750 : 500;
+    for (int i = 0; i < 8; i++) p->data_sd[i] = data_pins[i] - 8;
+    p->scp_sd = PIN_SCP - 8;
+    p->lp_sd = PIN_LP - 8;
+    p->fp_sd = PIN_FP - 8;
+    p->gpio = gpio;
+    p->gpio_pins = pins;
+    p->n_gpio_pins = 11;
+}
+
+static int run_smi(bool fb_source) {
+    static const int need[11] = {PIN_UD0, PIN_UD1, PIN_UD2, PIN_UD3, PIN_LD0, PIN_LD1,
+                                 PIN_LD2, PIN_LD3, PIN_SCP, PIN_LP,  PIN_FP};
+    for (int i = 0; i < 11; i++)
+        if (need[i] < 8 || need[i] > 23) {
+            fprintf(stderr, "SMI engine: GPIO %d is outside 8-23, see pins.h (or --engine bitbang)\n",
+                    need[i]);
+            gpio_release();
+            return 1;
+        }
+
+    struct smi_params p;
+    fill_smi_params(&p);
+    uint8_t *packed = malloc((size_t)half * clocks);
+    pack(packed);
+    if (smi_open(&p, packed) || smi_start()) {
+        smi_stop();
+        gpio_release();
+        return 1;
+    }
+    const struct smi_layout *l = smi_get_layout();
+    double scp_mhz = 1000.0 / (l->tick_ns * cfg.smi_tpc);
+    fprintf(stderr,
+            "SMI: %dx%d @ %.1f Hz, tick %.0f ns, SCP %.2f MHz, %d ticks/line (shift uses %.0f%%), "
+            "DMA %d. VEE %s. Ctrl-C to stop.\n",
+            cfg.width, cfg.height, l->fps, l->tick_ns, scp_mhz, l->ticks_per_line,
+            100.0 * (clocks * cfg.smi_tpc) / l->ticks_per_line, cfg.dma_chan,
+            cfg.no_vee ? "disabled" : "enabled after warm-up");
+
+    uint64_t start = now_ns(), last_stats = start;
+    uint64_t vee_at = start + (uint64_t)(cfg.vee_delay_frames * 1e9 / l->fps);
+    bool vee_on = false;
+    unsigned swaps = 0, swap_fail = 0;
+    while (!atomic_load(&stop_requested)) {
+        if (fb_source) {
+            fb_render();
+            pack(packed);
+            if (smi_show(packed))
+                swap_fail++;
+            else
+                swaps++;
+        }
+        unsigned restarts = smi_poll();
+        uint64_t t = now_ns();
+        if (!vee_on && t >= vee_at) {
+            if (!cfg.no_vee) gpio[REG_SET] = BIT(PIN_VEE_EN);
+            set_backlight(cfg.backlight);
+            vee_on = true;
+        }
+        if (cfg.stats && t - last_stats >= 5000000000ull) {
+            fprintf(stderr, "SMI %.1f fps | frame updates %u, failed %u | SMI restarts %u\n",
+                    l->fps, swaps, swap_fail, restarts);
+            swaps = swap_fail = 0;
+            last_stats = t;
+        }
+        usleep(1000000 / (unsigned)cfg.conv_hz);
+    }
+
+    /* Backlight and VEE off first, keep scanning while VEE decays. */
+    set_backlight(BL_OFF);
+    gpio[REG_CLR] = BIT(PIN_VEE_EN);
+    usleep(200000);
+    smi_stop();
+    gpio_release();
+    free(packed);
+    fprintf(stderr, "stopped\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     static const char *bl_names[] = {"off", "on", "high", NULL};
     static const struct option opts[] = {
@@ -573,7 +688,10 @@ int main(int argc, char **argv) {
         {"cpu", 1, 0, 'c'},       {"rt", 0, 0, 'r'},        {"dither", 0, 0, 'd'},
         {"threshold", 1, 0, 't'}, {"fb-offset", 1, 0, 'o'}, {"fb-scale", 1, 0, 'x'},
         {"conv-hz", 1, 0, 'z'},   {"stats", 0, 0, 'T'},     {"help", 0, 0, 'h'},
+        {"engine", 1, 0, 'E'},    {"smi-tick-ns", 1, 0, 'k'}, {"smi-clock-ticks", 1, 0, 'K'},
+        {"smi-lp-ticks", 1, 0, 'P'}, {"dma-chan", 1, 0, 'D'},
         {0, 0, 0, 0}};
+    static const char *engine_names[] = {"smi", "bitbang", NULL};
     int o;
     while ((o = getopt_long(argc, argv, "h", opts, NULL)) != -1) {
         switch (o) {
@@ -600,12 +718,18 @@ int main(int argc, char **argv) {
         case 'x': cfg.fb_scale = atoi(optarg); break;
         case 'z': cfg.conv_hz = atoi(optarg); break;
         case 'T': cfg.stats = true; break;
+        case 'E': cfg.engine = parse_enum(optarg, engine_names); break;
+        case 'k': cfg.smi_tick_ns = atoi(optarg); break;
+        case 'K': cfg.smi_tpc = atoi(optarg); break;
+        case 'P': cfg.smi_lp_ticks = atoi(optarg); break;
+        case 'D': cfg.dma_chan = atoi(optarg); break;
         default: usage(); return o == 'h' ? 0 : 2;
         }
     }
     if (cfg.width % 4 || cfg.height % 2 || cfg.width > MAX_W || cfg.height > MAX_H ||
         cfg.fps < 1 || cfg.slowdown < 1 || cfg.lp_width < 1 || cfg.fb_scale < 1 ||
-        cfg.conv_hz < 1) {
+        cfg.conv_hz < 1 || cfg.smi_tick_ns < 10 || cfg.smi_lp_ticks < 1 ||
+        (cfg.smi_tpc != 2 && cfg.smi_tpc != 3)) {
         fprintf(stderr, "invalid option values\n");
         return 2;
     }
@@ -649,6 +773,8 @@ int main(int argc, char **argv) {
     gpio_init();
     gpio[REG_SET] = BIT(PIN_LCD5V_EN); /* logic power first */
     usleep(20000);
+
+    if (cfg.engine == ENGINE_SMI) return run_smi(kind == SRC_FB);
 
     pthread_t th;
     if (pthread_create(&th, NULL, scan_thread, NULL)) {
