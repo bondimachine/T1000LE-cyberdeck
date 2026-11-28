@@ -132,6 +132,11 @@ install: deps
 	    else install -D -m 644 directfbrc $$d/directfbrc; fi; \
 	done
 
+# Draws test bars with SDL 1.2, to check the framebuffer without DOSBox.
+fbtest: fbtest.c $(B)/sdl12.stamp
+	$(CC) -O2 -Wall -o $@ fbtest.c $$($(STAGE)/bin/sdl-config --cflags --libs) \
+	    -Wl,-rpath,$(STAGE)/lib
+
 uninstall:
 	rm -f $(LIBDIR)/libSDL-1.2.so.$(OURVER) $(LIBDIR)/libSDL2-2.0.so.$(OURVER)
 	if [ -d $(B)/DirectFB2/build ]; then ninja -C $(B)/DirectFB2/build uninstall; fi
@@ -139,6 +144,6 @@ uninstall:
 	@ls -l $(LIBDIR)/libSDL-1.2.so.0 $(LIBDIR)/libSDL2-2.0.so.0 2>/dev/null || true
 
 clean:
-	rm -rf $(B)
+	rm -rf $(B) fbtest
 
 .PHONY: all deps install uninstall clean
