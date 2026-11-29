@@ -407,7 +407,13 @@ can also copy its settings into your own `~/.dosbox` config.
   `video` group), or the library in use isn't ours (check with
   `ldd $(command -v dosbox) | grep SDL`).
 - **Grey levels:** most games use colour. On the 1-bit panel, start `t1kfb`
-  with `--dither`, or tune `--threshold`. `t1kfb` keeps up if a program
+  with `--dither`, or tune `--threshold`. Dithering applies only to smooth
+  areas: next to a brightness jump larger than `--dither-edge` (default 48)
+  the plain threshold is used, so text and lines stay sharp. Raise it if
+  shaded graphics come out with too-hard outlines; `0` dithers everything,
+  which on the STN panel breaks up thin text. A weak VEE also washes out
+  dithering first: the panel needs the full −22 V under load (check with
+  `test:grey`). `t1kfb` keeps up if a program
   switches the framebuffer to 8 bpp (palette) or another depth while it
   runs; the log shows each mode change.
 - **Lag:** `t1kfb` samples the framebuffer 30 times a second. For games,

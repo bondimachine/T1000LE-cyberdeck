@@ -76,6 +76,7 @@ static struct {
     int vee_delay_frames;
     const char *source;
     bool dither;
+    int dither_edge;
     int threshold;
     int fb_xoff, fb_yoff, fb_scale;
     int conv_hz;
@@ -101,6 +102,7 @@ static struct {
     .vee_delay_frames = 10,
     .source = "test:calib",
     .threshold = 128,
+    .dither_edge = 48,
     .fb_scale = 1,
     .conv_hz = 30,
 };
@@ -529,15 +531,44 @@ static inline unsigned chan8(uint32_t px, const struct fb_bitfield *bf) {
 }
 
 /*
+ * Luma to 1 bit. Without --dither it's a plain threshold. With --dither,
+ * smooth areas (photos, video, gradients) get 4x4 ordered dithering, but a
+ * pixel next to a sharp jump in brightness (more than --dither-edge) keeps
+ * the plain threshold. Otherwise the console's thin grey text strokes would
+ * be broken into dots and fade away on the STN panel.
+ */
+static void dither_luma(const uint8_t *luma, int W, int H) {
+    const int edge = cfg.dither_edge, th0 = cfg.threshold;
+    for (int y = 0; y < H; y++) {
+        const uint8_t *r = luma + (size_t)y * W;
+        const uint8_t *up = y > 0 ? r - W : r, *dn = y < H - 1 ? r + W : r;
+        for (int x = 0; x < W; x++) {
+            int l = r[x], th = th0;
+            if (cfg.dither) {
+                bool sharp = false;
+                if (edge > 0) { /* any of the 8 neighbours far off? */
+                    int x0 = x > 0 ? x - 1 : x, x1 = x < W - 1 ? x + 1 : x;
+                    for (int nx = x0; nx <= x1 && !sharp; nx++)
+                        sharp = abs(l - up[nx]) > edge || abs(l - r[nx]) > edge ||
+                                abs(l - dn[nx]) > edge;
+                }
+                if (!sharp) th = bayer[y & 3][x & 3] * 16 + 8;
+            }
+            img[(size_t)y * W + x] = l < th; /* dark source pixel -> ink */
+        }
+    }
+}
+
+/*
  * The framebuffer is uncached memory, and every read of it is a separate trip
  * over the same bus the GPIO writes use. So each source row is copied once
  * with memcpy (wide, sequential reads) into a cached buffer, and the per-pixel
  * work happens there. Reading it pixel by pixel stalled the scan thread.
  */
 static void fb_render(void) {
-    static uint8_t *rowbuf;
+    static uint8_t *rowbuf, *luma;
     static uint32_t *sum;
-    static unsigned cap_span, cap_w;
+    static unsigned cap_span, cap_w, cap_px;
     if (!fb_refresh(false)) return; /* keep showing the previous image */
     const int s = cfg.fb_scale, W = cfg.width;
     const unsigned bpp = fbs.v.bits_per_pixel / 8;
@@ -551,6 +582,11 @@ static void fb_render(void) {
         free(sum);
         sum = malloc((size_t)W * sizeof *sum);
         cap_w = (unsigned)W;
+    }
+    if ((unsigned)(W * cfg.height) > cap_px) {
+        free(luma);
+        luma = malloc((size_t)W * cfg.height);
+        cap_px = (unsigned)(W * cfg.height);
     }
     const unsigned sx0 = (unsigned)cfg.fb_xoff;
     for (int y = 0; y < cfg.height; y++) {
@@ -580,12 +616,9 @@ static void fb_render(void) {
                 sum[i / (unsigned)s] += l;
             }
         }
-        for (int x = 0; x < W; x++) {
-            unsigned l = sum[x] / (unsigned)(s * s);
-            unsigned th = cfg.dither ? bayer[y & 3][x & 3] * 16u + 8u : (unsigned)cfg.threshold;
-            img[(size_t)y * W + x] = l < th; /* dark source pixel -> ink */
-        }
+        for (int x = 0; x < W; x++) luma[(size_t)y * W + x] = (uint8_t)(sum[x] / (unsigned)(s * s));
     }
+    dither_luma(luma, W, cfg.height);
 }
 
 /* ------------------------------------------------------ runtime flags */
@@ -656,6 +689,9 @@ static void usage(void) {
         "  --vee-delay N       frames before VEE is enabled (default 10)\n"
         "  --dither            ordered dithering for fb source (default: threshold)\n"
         "  --threshold N       luma threshold 0-255 for fb source (default 128)\n"
+        "  --dither-edge N     with --dither, pixels next to a brightness jump above N\n"
+        "                      use the threshold so text stays sharp (default 48,\n"
+        "                      0 = dither everything)\n"
         "  --fb-offset X,Y     top-left of the region read from the framebuffer\n"
         "  --fb-scale N        downscale the framebuffer by N (box filter)\n"
         "  --conv-hz N         framebuffer sampling rate (default 30)\n"
@@ -779,7 +815,7 @@ int main(int argc, char **argv) {
         {"conv-hz", 1, 0, 'z'},   {"stats", 0, 0, 'T'},     {"help", 0, 0, 'h'},
         {"engine", 1, 0, 'E'},    {"smi-tick-ns", 1, 0, 'k'}, {"smi-clock-ticks", 1, 0, 'K'},
         {"smi-lp-ticks", 1, 0, 'P'}, {"dma-chan", 1, 0, 'D'}, {"invert-file", 1, 0, 'I'},
-        {"dither-file", 1, 0, 'J'},
+        {"dither-file", 1, 0, 'J'},   {"dither-edge", 1, 0, 'G'},
         {0, 0, 0, 0}};
     static const char *engine_names[] = {"smi", "bitbang", NULL};
     int o;
@@ -815,6 +851,7 @@ int main(int argc, char **argv) {
         case 'D': cfg.dma_chan = atoi(optarg); break;
         case 'I': cfg.invert_file = optarg; break;
         case 'J': cfg.dither_file = optarg; break;
+        case 'G': cfg.dither_edge = atoi(optarg); break;
         default: usage(); return o == 'h' ? 0 : 2;
         }
     }
