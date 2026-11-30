@@ -33,9 +33,10 @@
  * PJ7-1 (PVBL, the backlight supply). Never wire this pin to PJ7-1 directly. */
 #define PIN_PVBL 27 /* header 13 */
 
-/* Other backlight lines (":000" suffix = active low); exact role unconfirmed. */
+/* Other backlight line (":000" suffix = active low); exact role unconfirmed.
+ * PJ7-4, listed as CBLHI, is ground on the panel side: leave it unconnected
+ * (or tie it to GND), never to a GPIO. */
 #define PIN_CBLON 5 /* header 29 -> PJ7-3 */
-#define PIN_CBLHI 6 /* header 31 -> PJ7-4 */
 #define CBL_ACTIVE_LOW 1
 
 /* Power switches on our adapter board (active high). */

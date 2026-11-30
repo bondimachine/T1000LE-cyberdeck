@@ -26,7 +26,8 @@ Raspberry Pi 3/4 ──GPIO via SMI + DMA (3.3V, direct)──► PJ7  LCD (640x
 > **power supply**, not a logic signal. VEE is −22 V.
 > **Unverified so far:** the panel timing details (bit order, FP position),
 > the voltage PVBL needs (5V did not start the inverter), and the exact role
-> of CBLON/CBLHI. The driver has flags for the timing details
+> of CBLON. PJ7-4, listed as CBLHI, measures as ground on the panel.
+> The driver has flags for the timing details
 > (see bring-up below). The panel's part number (sticker on the back of the
 > LCD module) would lead to a datasheet that settles them.
 
@@ -41,7 +42,7 @@ Raspberry Pi 3/4 ──GPIO via SMI + DMA (3.3V, direct)──► PJ7  LCD (640x
 | 1 | PVBL | backlight power (voltage unconfirmed) | via backlight switch, enable GPIO 27 (13). **Never direct to GPIO** |
 | 2, 6, 10, 17, 22 | GND | | GND |
 | 3 | CBLON (active low) | backlight-related, unconfirmed | 5 (29) |
-| 4 | CBLHI (active low) | probably brightness select, unconfirmed | 6 (31) |
+| 4 | GND (listed as CBLHI) | ground on the panel side (measured) | **not connected**, or GND |
 | 5 | N/C | | |
 | 7 | FP | frame pulse | 10 (19) |
 | 8 | LP | line latch | 9 (21) |
@@ -87,7 +88,6 @@ FP also feeds the 74HCT123 VEE failsafe, so move that wire too.
 | 24 | 8 | SCP | PJ7-9 (via 33–100 Ω) |
 | 25 | GND | GND | PJ7-22 |
 | 29 | 5 | CBLON | PJ7-3 |
-| 31 | 6 | CBLHI | PJ7-4 |
 | 32 | 12 | VEE_EN | VEE supply enable (through the failsafe AND) → VEE out to PJ7-16 |
 | 33 | 13 | LCD5V_EN | 5V switch (NPN base via 1k) → switched 5V to PJ7-15 |
 | 35 | 19 | UD3 | PJ7-14 |
@@ -142,13 +142,13 @@ the common ground.
    - At 70 Hz, FP arrives every 14 ms. If it stops for more than about 45 ms,
      VEE is cut in hardware.
 5. **Backlight.** PVBL (PJ7-1) powers the backlight inverter in the lid, with
-   PJ7-2 as its return. CBLON/CBLHI are probably the inverter's on and
-   brightness controls.
+   PJ7-2 as its return. CBLON is probably the inverter's on control.
+   PJ7-4 (listed as CBLHI) is ground on the panel, so it's not a control.
    - Switch PVBL with a second P-MOSFET high-side switch, built like the
      LCD5V one, with its NPN driven from GPIO 27. Never connect PJ7-1 to a
      GPIO: a pin can't supply the inverter's current.
    - The voltage is still unknown. 5V drew only about 60 mA in total with
-     every CBLON/CBLHI combination, so the inverter didn't start. Check the
+     every CBLON/PJ7-4 combination, so the inverter didn't start. Check the
      manual's power-supply table, or the inverter's capacitor ratings and
      chip part number, before trying anything higher. If it needs more than
      5V, add a boost converter in front of the switch.
@@ -284,7 +284,7 @@ Go step by step. Stop at the first thing that looks wrong.
    `--smi-clock-ticks 2` makes a clock 2 ticks by changing data on the
    rising edge. That only works if the panel latches on the falling edge.
    | Panel shows nothing but timing is right | check VEE is actually reaching PJ7-16 |
-   | Image readable but no backlight | `--backlight high`; check the inverter's power |
+   | Image readable but no backlight | check the inverter's power (PVBL) |
 
    There is no AC ("M") signal on the connector, so the panel must generate
    it internally. The driver turns the backlight (PVBL) on together with VEE,
