@@ -49,14 +49,14 @@
 _Static_assert(PIN_UD0 < 32 && PIN_UD1 < 32 && PIN_UD2 < 32 && PIN_UD3 < 32 &&
                    PIN_LD0 < 32 && PIN_LD1 < 32 && PIN_LD2 < 32 && PIN_LD3 < 32 &&
                    PIN_SCP < 32 && PIN_LP < 32 && PIN_FP < 32 && PIN_PVBL < 32 &&
-                   PIN_CBLON < 32 && PIN_VEE_EN < 32 && PIN_LCD5V_EN < 32,
+                   PIN_CBLON < 32 && PIN_CBLHI < 32 && PIN_VEE_EN < 32 && PIN_LCD5V_EN < 32,
                "all pins must be in GPIO bank 0");
 
 /* Data bit i of a packed byte goes to data_pins[i]: bits 0-3 upper, 4-7 lower. */
 static const int data_pins[8] = {PIN_UD0, PIN_UD1, PIN_UD2, PIN_UD3,
                                  PIN_LD0, PIN_LD1, PIN_LD2, PIN_LD3};
 
-enum backlight { BL_OFF, BL_ON };
+enum backlight { BL_OFF, BL_ON, BL_HIGH };
 enum engine { ENGINE_SMI, ENGINE_BITBANG };
 
 static struct {
@@ -136,7 +136,7 @@ static inline void gclr(uint32_t m) {
 
 static uint32_t all_pins_mask(void) {
     return data_mask | BIT(PIN_SCP) | BIT(PIN_LP) | BIT(PIN_FP) | BIT(PIN_PVBL) |
-           BIT(PIN_CBLON) | BIT(PIN_VEE_EN) | BIT(PIN_LCD5V_EN);
+           BIT(PIN_CBLON) | BIT(PIN_CBLHI) | BIT(PIN_VEE_EN) | BIT(PIN_LCD5V_EN);
 }
 
 static char model[128];
@@ -182,19 +182,26 @@ static void gpio_init(void) {
 
     /* Safe idle state BEFORE switching to outputs: everything low, backlight off. */
     gpio[REG_CLR] = all_pins_mask();
-    if (CBL_ACTIVE_LOW) gpio[REG_SET] = BIT(PIN_CBLON);
+    if (CBL_ACTIVE_LOW) gpio[REG_SET] = BIT(PIN_CBLON) | BIT(PIN_CBLHI);
     uint32_t m = all_pins_mask();
     for (int pin = 0; pin < 32; pin++)
         if (m & BIT(pin)) gpio_fsel(pin, FSEL_OUT);
 }
 
 /* PIN_PVBL enables the switch that powers PJ7-1 (the backlight supply).
- * CBLON is driven along with it; its exact role is unconfirmed (probably
- * inverter on). */
+ * CBLON/CBLHI are driven along with it; their exact role is unconfirmed
+ * (probably inverter on and brightness select). */
 static void set_backlight(enum backlight bl) {
-    bool on = bl != BL_OFF;
+    bool on = bl != BL_OFF, hi = bl == BL_HIGH;
     gpio[on ? REG_SET : REG_CLR] = BIT(PIN_PVBL);
-    gpio[on != CBL_ACTIVE_LOW ? REG_SET : REG_CLR] = BIT(PIN_CBLON);
+    uint32_t on_bit = BIT(PIN_CBLON), hi_bit = BIT(PIN_CBLHI);
+    if (CBL_ACTIVE_LOW) {
+        gpio[on ? REG_CLR : REG_SET] = on_bit;
+        gpio[hi ? REG_CLR : REG_SET] = hi_bit;
+    } else {
+        gpio[on ? REG_SET : REG_CLR] = on_bit;
+        gpio[hi ? REG_SET : REG_CLR] = hi_bit;
+    }
 }
 
 static void gpio_release(void) {
@@ -677,7 +684,7 @@ static void usage(void) {
         "  --fp-line N         line whose latch carries FP (default 0)\n"
         "  --lsb-first         first pixel of each group on D0 (default D3)\n"
         "  --invert            swap dark and clear pixels\n"
-        "  --backlight MODE    off | on (default on; turned on once VEE is up)\n"
+        "  --backlight MODE    off | on | high (default on; turned on once VEE is up)\n"
         "  --no-vee            never enable VEE (scope/timing tests)\n"
         "  --vee-delay N       frames before VEE is enabled (default 10)\n"
         "  --dither            ordered dithering for fb source (default: threshold)\n"
@@ -797,7 +804,7 @@ static int run_smi(bool fb_source) {
 }
 
 int main(int argc, char **argv) {
-    static const char *bl_names[] = {"off", "on", NULL};
+    static const char *bl_names[] = {"off", "on", "high", NULL};
     static const struct option opts[] = {
         {"source", 1, 0, 's'},    {"size", 1, 0, 'S'},      {"fps", 1, 0, 'f'},
         {"slowdown", 1, 0, 'w'},  {"lp-width", 1, 0, 'l'},  {"fp-line", 1, 0, 'F'},
