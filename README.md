@@ -88,7 +88,6 @@ FP also feeds the 74HCT123 VEE failsafe, so move that wire too.
 | 24 | 8 | SCP | PJ7-9 (via 33–100 Ω) |
 | 25 | GND | GND | PJ7-22 |
 | 29 | 5 | CBLON | PJ7-3 |
-| 30 | GND | GND | PJ7-4 (CBLHI, held low as on the motherboard) |
 | 32 | 12 | VEE_EN | VEE supply enable (through the failsafe AND) → VEE out to PJ7-16 |
 | 33 | 13 | LCD5V_EN | 5V switch (NPN base via 1k) → switched 5V to PJ7-15 |
 | 35 | 19 | UD3 | PJ7-14 |
