@@ -34,8 +34,8 @@
 #define PIN_PVBL 27 /* header 13 */
 
 /* Other backlight line (":000" suffix = active low); exact role unconfirmed.
- * PJ7-4, listed as CBLHI, is ground on the panel side: leave it unconnected
- * (or tie it to GND), never to a GPIO. */
+ * PJ7-4 (CBLHI) needs no GPIO: the original motherboard ties it to GND,
+ * so tie it to GND on the adapter too. */
 #define PIN_CBLON 5 /* header 29 -> PJ7-3 */
 #define CBL_ACTIVE_LOW 1
 

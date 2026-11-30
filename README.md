@@ -26,7 +26,7 @@ Raspberry Pi 3/4 ──GPIO via SMI + DMA (3.3V, direct)──► PJ7  LCD (640x
 > **power supply**, not a logic signal. VEE is −22 V.
 > **Unverified so far:** the panel timing details (bit order, FP position),
 > the voltage PVBL needs (5V did not start the inverter), and the exact role
-> of CBLON. PJ7-4, listed as CBLHI, measures as ground on the panel.
+> of CBLON. PJ7-4 (CBLHI) is tied to GND on the original motherboard.
 > The driver has flags for the timing details
 > (see bring-up below). The panel's part number (sticker on the back of the
 > LCD module) would lead to a datasheet that settles them.
@@ -42,7 +42,7 @@ Raspberry Pi 3/4 ──GPIO via SMI + DMA (3.3V, direct)──► PJ7  LCD (640x
 | 1 | PVBL | backlight power (voltage unconfirmed) | via backlight switch, enable GPIO 27 (13). **Never direct to GPIO** |
 | 2, 6, 10, 17, 22 | GND | | GND |
 | 3 | CBLON (active low) | backlight-related, unconfirmed | 5 (29) |
-| 4 | GND (listed as CBLHI) | ground on the panel side (measured) | **not connected**, or GND |
+| 4 | CBLHI (active low) | tied to GND on the original motherboard (measured) | GND |
 | 5 | N/C | | |
 | 7 | FP | frame pulse | 10 (19) |
 | 8 | LP | line latch | 9 (21) |
@@ -143,7 +143,8 @@ the common ground.
      VEE is cut in hardware.
 5. **Backlight.** PVBL (PJ7-1) powers the backlight inverter in the lid, with
    PJ7-2 as its return. CBLON is probably the inverter's on control.
-   PJ7-4 (listed as CBLHI) is ground on the panel, so it's not a control.
+   PJ7-4 (CBLHI) is tied to GND on the original motherboard, so tie it to
+   GND here too.
    - Switch PVBL with a second P-MOSFET high-side switch, built like the
      LCD5V one, with its NPN driven from GPIO 27. Never connect PJ7-1 to a
      GPIO: a pin can't supply the inverter's current.
