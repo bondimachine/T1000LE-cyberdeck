@@ -25,7 +25,7 @@ Raspberry Pi 3/4 ──GPIO via SMI + DMA (3.3V, direct)──► PJ7  LCD (640x
 > **Known:** PVBL (pin 1, thick wire, returning on pin 2) is the backlight's
 > **power supply**, not a logic signal. VEE is −22 V.
 > **Unverified so far:** the panel timing details (bit order, FP position),
-> the voltage PVBL needs (5V did not start the inverter), and the exact role
+> the exact PVBL voltage (the inverter starts just above 5.2 V), and the exact role
 > of CBLON/CBLHI. The driver has flags for the timing details
 > (see bring-up below). The panel's part number (sticker on the back of the
 > LCD module) would lead to a datasheet that settles them.
@@ -38,7 +38,7 @@ Raspberry Pi 3/4 ──GPIO via SMI + DMA (3.3V, direct)──► PJ7  LCD (640x
 
 | PJ7 | Signal | Meaning (best guess) | Pi GPIO (header pin) |
 |---|---|---|---|
-| 1 | PVBL | backlight power (voltage unconfirmed) | via backlight switch, enable GPIO 27 (13). **Never direct to GPIO** |
+| 1 | PVBL | backlight power, starts just above 5.2 V | via backlight switch, enable GPIO 27 (13). **Never direct to GPIO** |
 | 2, 6, 10, 17, 22 | GND | | GND |
 | 3 | CBLON (active low) | backlight-related, unconfirmed | 5 (29) |
 | 4 | CBLHI (active low) | probably brightness select, unconfirmed | 6 (31) |
@@ -72,7 +72,7 @@ FP also feeds the 74HCT123 VEE failsafe, so move that wire too.
 
 | Header | GPIO | Signal | Goes to |
 |---|---|---|---|
-| 2 / 4 | 5V | 5V supply | 5V switch input (→ PJ7-15), VEE supply input, backlight switch input if PVBL turns out to be 5V |
+| 2 / 4 | 5V | 5V supply | 5V switch input (→ PJ7-15), VEE supply input, (PVBL needs its own ~5.5–6 V supply, see Backlight) |
 | 6 | GND | GND | PJ7-2 |
 | 9 | GND | GND | PJ7-6 |
 | 11 | 17 | UD1 | PJ7-12 |
@@ -147,11 +147,13 @@ the common ground.
    - Switch PVBL with a second P-MOSFET high-side switch, built like the
      LCD5V one, with its NPN driven from GPIO 27. Never connect PJ7-1 to a
      GPIO: a pin can't supply the inverter's current.
-   - The voltage is still unknown. 5V drew only about 60 mA in total with
-     every CBLON/CBLHI combination, so the inverter didn't start. Check the
-     manual's power-supply table, or the inverter's capacitor ratings and
-     chip part number, before trying anything higher. If it needs more than
-     5V, add a boost converter in front of the switch.
+   - **The inverter starts just above 5.2 V** (measured on the bench). At
+     5.0 V it only drew about 60 mA and didn't start. The Pi's 5 V rail,
+     minus the switch's drop, is not enough, so feed the switch from a
+     small adjustable boost converter (MT3608 or similar) set to about
+     5.5–6 V. That leaves margin for the drop without stressing the
+     inverter; measure the current it draws once lit and size the
+     converter for at least twice that.
    - If the inverter or lamp is dead, a white LED backlight cut to size
      (5V, dimmable from GPIO 27 with PWM) is a simpler replacement.
 
