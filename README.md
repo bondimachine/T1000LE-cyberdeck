@@ -413,7 +413,11 @@ can also copy its settings into your own `~/.dosbox` config.
   areas: next to a brightness jump larger than `--dither-edge` (default 48)
   the plain threshold is used, so text and lines stay sharp. Raise it if
   shaded graphics come out with too-hard outlines; `0` dithers everything,
-  which on the STN panel breaks up thin text. A weak VEE also washes out
+  which on the STN panel breaks up thin text. The default 4x4 pattern
+  (`--dither-matrix balanced`) puts the same number of dots in every row at
+  every grey level. Classic Bayer (`--dither-matrix bayer`) leaves some
+  levels with full rows next to empty ones, and the STN panel shows that as
+  horizontal stripes. A weak VEE also washes out
   dithering first: the panel needs the full −22 V under load (check with
   `test:grey`). `t1kfb` keeps up if a program
   switches the framebuffer to 8 bpp (palette) or another depth while it

@@ -77,6 +77,7 @@ static struct {
     const char *source;
     bool dither;
     int dither_edge;
+    int dither_matrix; /* index into dither_mats */
     int threshold;
     int fb_xoff, fb_yoff, fb_scale;
     int conv_hz;
@@ -366,8 +367,23 @@ static void pack(uint8_t *out) {
 static const char *patterns[] = {"calib", "checker", "border", "halves", "hlines", "vlines",
                                  "diag",  "grey",    "all",    "none",   NULL};
 
-/* 4x4 ordered-dither thresholds, used by --dither and test:grey. */
-static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+/*
+ * 4x4 ordered-dither thresholds, used by --dither and test:grey.
+ *
+ * Bayer leaves some grey levels with whole rows empty next to rows of dots
+ * (at level 12, rows 0 and 2 are solid). An STN panel shows a row slightly
+ * differently depending on how many of its pixels are dark (crosstalk), so
+ * that shows up as horizontal stripes. "balanced" is the same as Bayer
+ * wherever Bayer is fine, including the 50% checkerboard, but at every level
+ * each row and column holds the same number of dots (+-1), spread out, so the
+ * problem levels become diagonals instead of lines.
+ */
+static const char *dither_mat_names[] = {"balanced", "bayer", NULL};
+static const uint8_t dither_mats[2][4][4] = {
+    {{0, 8, 4, 12}, {10, 2, 14, 6}, {5, 13, 1, 9}, {15, 7, 11, 3}},
+    {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}},
+};
+#define DITHER_T(y, x) dither_mats[cfg.dither_matrix][(y) & 3][(x) & 3]
 
 static bool render_test(const char *name) {
     const int W = cfg.width, H = cfg.height;
@@ -390,7 +406,7 @@ static bool render_test(const char *name) {
             else if (!strcmp(name, "grey"))
                 /* 17 vertical bands, from clear to dark through every dither
                  * level; band 8 (middle) is a 1-pixel checkerboard. */
-                v = edge || bayer[y & 3][x & 3] < x * 17 / W;
+                v = edge || DITHER_T(y, x) < x * 17 / W;
             else if (!strcmp(name, "all"))
                 v = true;
             else if (!strcmp(name, "none"))
@@ -552,7 +568,7 @@ static void dither_luma(const uint8_t *luma, int W, int H) {
                         sharp = abs(l - up[nx]) > edge || abs(l - r[nx]) > edge ||
                                 abs(l - dn[nx]) > edge;
                 }
-                if (!sharp) th = bayer[y & 3][x & 3] * 16 + 8;
+                if (!sharp) th = DITHER_T(y, x) * 16 + 8;
             }
             img[(size_t)y * W + x] = l < th; /* dark source pixel -> ink */
         }
@@ -692,6 +708,8 @@ static void usage(void) {
         "  --dither-edge N     with --dither, pixels next to a brightness jump above N\n"
         "                      use the threshold so text stays sharp (default 48,\n"
         "                      0 = dither everything)\n"
+        "  --dither-matrix M   balanced | bayer (default balanced; bayer gives\n"
+        "                      horizontal stripes on the STN panel)\n"
         "  --fb-offset X,Y     top-left of the region read from the framebuffer\n"
         "  --fb-scale N        downscale the framebuffer by N (box filter)\n"
         "  --conv-hz N         framebuffer sampling rate (default 30)\n"
@@ -816,6 +834,7 @@ int main(int argc, char **argv) {
         {"engine", 1, 0, 'E'},    {"smi-tick-ns", 1, 0, 'k'}, {"smi-clock-ticks", 1, 0, 'K'},
         {"smi-lp-ticks", 1, 0, 'P'}, {"dma-chan", 1, 0, 'D'}, {"invert-file", 1, 0, 'I'},
         {"dither-file", 1, 0, 'J'},   {"dither-edge", 1, 0, 'G'},
+        {"dither-matrix", 1, 0, 'M'},
         {0, 0, 0, 0}};
     static const char *engine_names[] = {"smi", "bitbang", NULL};
     int o;
@@ -852,6 +871,7 @@ int main(int argc, char **argv) {
         case 'I': cfg.invert_file = optarg; break;
         case 'J': cfg.dither_file = optarg; break;
         case 'G': cfg.dither_edge = atoi(optarg); break;
+        case 'M': cfg.dither_matrix = parse_enum(optarg, dither_mat_names); break;
         default: usage(); return o == 'h' ? 0 : 2;
         }
     }
