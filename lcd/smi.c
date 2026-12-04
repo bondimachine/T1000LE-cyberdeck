@@ -183,7 +183,9 @@ static struct {
     struct cb *cb[2];
     int ncb;
     uint16_t *wave[2], *scratch;
-    size_t wave_bytes, packed_bytes;
+    size_t wave_bytes, packed_bytes; /* the whole set of nframes */
+    size_t frame_bytes, frame_packed;  /* one frame */
+    int nframes;
     uint8_t *last;
     int cur;
     unsigned restarts;
@@ -266,6 +268,13 @@ static bool wait_clock(bool busy) {
 
 const struct smi_layout *smi_get_layout(void) { return &S.l; }
 
+/* Waveforms for all nframes frames, back to back, into S.scratch. */
+static void build_set(const uint8_t *packed) {
+    for (int f = 0; f < S.nframes; f++)
+        smi_build(&S.p, &S.l, packed + f * S.frame_packed,
+                  (uint16_t *)((uint8_t *)S.scratch + f * S.frame_bytes));
+}
+
 int smi_open(const struct smi_params *p, const uint8_t *first) {
     char err[256];
     S.p = *p;
@@ -285,8 +294,11 @@ int smi_open(const struct smi_params *p, const uint8_t *first) {
     if (!S.smi || !S.dmab || !S.clk) return -1;
     S.dma = S.dmab + (size_t)p->dma_chan * 0x100 / 4;
 
-    S.wave_bytes = (size_t)S.l.ticks_per_line * p->half * sizeof(uint16_t);
-    S.packed_bytes = (size_t)p->half * p->clocks;
+    S.nframes = p->nframes > 1 ? p->nframes : 1;
+    S.frame_bytes = (size_t)S.l.ticks_per_line * p->half * sizeof(uint16_t);
+    S.frame_packed = (size_t)p->half * p->clocks;
+    S.wave_bytes = S.frame_bytes * S.nframes;
+    S.packed_bytes = S.frame_packed * S.nframes;
     S.ncb = (int)((S.wave_bytes + CHUNK - 1) / CHUNK);
     size_t cb_bytes = (2 * (size_t)S.ncb * sizeof(struct cb) + 63) & ~(size_t)63;
     S.size = (cb_bytes + 2 * S.wave_bytes + 4095) & ~(size_t)4095;
@@ -333,7 +345,7 @@ int smi_open(const struct smi_params *p, const uint8_t *first) {
             S.cb[f][i] = c;
         }
 
-    smi_build(p, &S.l, first, S.scratch);
+    build_set(first);
     memcpy(S.wave[0], S.scratch, S.wave_bytes);
     memcpy(S.wave[1], S.scratch, S.wave_bytes);
     memcpy(S.last, first, S.packed_bytes);
@@ -412,7 +424,7 @@ int smi_start(void) {
 int smi_show(const uint8_t *packed) {
     if (!memcmp(packed, S.last, S.packed_bytes)) return 0; /* unchanged */
     int nxt = 1 - S.cur;
-    smi_build(&S.p, &S.l, packed, S.scratch);
+    build_set(packed);
     memcpy(S.wave[nxt], S.scratch, S.wave_bytes);
     __sync_synchronize();
 
@@ -467,7 +479,7 @@ double smi_measure_fps(double seconds) {
         prev = pos;
     }
     if (first < 0 || t <= t0) return 0;
-    double frames = wraps + (double)(prev - first) / (double)S.wave_bytes;
+    double frames = ((double)wraps * S.wave_bytes + (double)(prev - first)) / (double)S.frame_bytes;
     return frames * 1e9 / (double)(t - t0);
 }
 

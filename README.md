@@ -420,7 +420,18 @@ can also copy its settings into your own `~/.dosbox` config.
   (`--dither-matrix balanced`) puts the same number of dots in every row at
   every grey level. Classic Bayer (`--dither-matrix bayer`) leaves some
   levels with full rows next to empty ones, and the STN panel shows that as
-  horizontal stripes. A weak VEE also washes out
+  horizontal stripes.
+- **More grey levels (FRC):** `--frc` (SMI engine) adds greys over time, the
+  way monochrome LCD controllers of the era did. The panel itself is strictly
+  1 bit per pixel per frame; with `--frc` it is shown 4 frames in turn, and
+  its slow response blends them. Each frame is still a row-balanced dither
+  (no stripes, and large areas don't flicker as a whole), and each pixel
+  takes its turn through the pattern, so greys look smoother and there are
+  65 levels instead of 17. Text and edges stay sharp as with `--dither`, and
+  `t1kfb-dither` still turns it all on and off. `test:grey` shows 65 bands
+  with `--frc`. Cost: each image change writes 4 frames to GPU memory
+  instead of 1, more bus traffic during video; `--stats` shows whether the
+  refresh still keeps up. A weak VEE also washes out
   dithering first: the panel needs the full −22 V under load (check with
   `test:grey`). `t1kfb` keeps up if a program
   switches the framebuffer to 8 bpp (palette) or another depth while it

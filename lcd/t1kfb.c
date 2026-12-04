@@ -78,6 +78,7 @@ static struct {
     bool dither;
     int dither_edge;
     int dither_matrix; /* index into dither_mats */
+    int frc;           /* frames per image: 1, or 4 with --frc (greys over time) */
     int threshold;
     int fb_xoff, fb_yoff, fb_scale;
     int conv_hz;
@@ -106,6 +107,7 @@ static struct {
     .source = "test:calib",
     .threshold = 128,
     .dither_edge = 48,
+    .frc = 1,
     .fb_scale = 1,
     .conv_hz = 30,
 };
@@ -347,12 +349,14 @@ static void *scan_thread(void *arg) {
 
 /* ------------------------------------------------------------- sources */
 
-static uint8_t *img; /* width*height, 1 = dark ("ink") pixel */
+/* width*height each, 1 = dark ("ink") pixel. One plane per FRC frame;
+ * img is the first (the only one without --frc). */
+static uint8_t *planes[4], *img;
 
-static void pack(uint8_t *out) {
+static void pack_plane(const uint8_t *src, uint8_t *out) {
     const int W = cfg.width;
     for (int r = 0; r < half; r++) {
-        const uint8_t *up = img + (size_t)r * W, *lo = img + (size_t)(r + half) * W;
+        const uint8_t *up = src + (size_t)r * W, *lo = src + (size_t)(r + half) * W;
         for (int c = 0; c < clocks; c++) {
             uint8_t b = 0;
             for (int k = 0; k < 4; k++) {
@@ -364,6 +368,18 @@ static void pack(uint8_t *out) {
             out[(size_t)r * clocks + c] = b;
         }
     }
+}
+
+static void pack(uint8_t *out) { pack_plane(img, out); }
+
+/* All cfg.frc frames back to back, for the SMI engine. */
+static void pack_all(uint8_t *out) {
+    for (int f = 0; f < cfg.frc; f++) pack_plane(planes[f], out + (size_t)f * half * clocks);
+}
+
+/* Sources that make one 1-bit image show it in every FRC frame. */
+static void sync_planes(void) {
+    for (int f = 1; f < cfg.frc; f++) memcpy(planes[f], img, (size_t)cfg.width * cfg.height);
 }
 
 static const char *patterns[] = {"calib", "checker", "border", "halves", "hlines", "vlines",
@@ -387,8 +403,45 @@ static const uint8_t dither_mats[2][4][4] = {
 };
 #define DITHER_T(y, x) dither_mats[cfg.dither_matrix][(y) & 3][(x) & 3]
 
+/*
+ * --frc: greys over time as well as space. The panel is shown 4 frames in
+ * turn (FRC, as monochrome LCD controllers of the era did). Each frame is
+ * the 4x4 matrix shifted, so every frame on its own is a balanced dither
+ * (no stripes, no frame-to-frame flicker of large areas), while each pixel
+ * meets one threshold from each quarter of the range, one per frame: over
+ * time it shows its own grey rather than a fixed texture. The shifts go back
+ * and forth so the pattern doesn't crawl, and a pixel's first two "on"
+ * frames are 2 apart (35 Hz rather than 17.5 Hz flicker at 50%). A per-frame
+ * offset makes all 64 thresholds distinct: 65 grey levels instead of 17.
+ * The shifts are worked out for the balanced matrix.
+ */
+static const int8_t frc_shift[4][2] = {{0, 0}, {0, 1}, {2, 0}, {2, 1}}; /* dy, dx */
+static const uint8_t frc_fine[4] = {0, 2, 1, 3};
+
+static inline int dither_threshold(int y, int x, int f) {
+    if (cfg.frc == 1) return DITHER_T(y, x) * 16 + 8;
+    return DITHER_T(y + frc_shift[f][0], x + frc_shift[f][1]) * 16 + frc_fine[f] * 4 + 2;
+}
+
+static uint8_t *luma_buf; /* width*height grey, for test:grey */
+static void dither_luma(const uint8_t *luma, int W, int H, bool dither);
+
 static bool render_test(const char *name) {
     const int W = cfg.width, H = cfg.height;
+    if (!strcmp(name, "grey")) {
+        /* Vertical bands from clear to dark through every grey level: 17,
+         * or 65 with --frc. The middle one is a 1-pixel checkerboard. Always
+         * dithered, whatever --dither says, to show what the panel can do. */
+        const int nb = cfg.frc > 1 ? 65 : 17;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                int b = x * nb / W, l = 256 - b * 256 / (nb - 1) - 1;
+                bool edge = x == 0 || y == 0 || x == W - 1 || y == H - 1;
+                luma_buf[(size_t)y * W + x] = (uint8_t)(edge ? 0 : l < 0 ? 0 : l);
+            }
+        dither_luma(luma_buf, W, H, true);
+        return true;
+    }
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
             bool v;
@@ -405,10 +458,6 @@ static bool render_test(const char *name) {
                 v = x % 4 == 0;
             else if (!strcmp(name, "diag"))
                 v = (x + y) % 16 == 0;
-            else if (!strcmp(name, "grey"))
-                /* 17 vertical bands, from clear to dark through every dither
-                 * level; band 8 (middle) is a 1-pixel checkerboard. */
-                v = edge || DITHER_T(y, x) < x * 17 / W;
             else if (!strcmp(name, "all"))
                 v = true;
             else if (!strcmp(name, "none"))
@@ -423,6 +472,7 @@ static bool render_test(const char *name) {
                 return false;
             img[(size_t)y * W + x] = v;
         }
+    sync_planes();
     return true;
 }
 
@@ -555,24 +605,25 @@ static inline unsigned chan8(uint32_t px, const struct fb_bitfield *bf) {
  * the plain threshold. Otherwise the console's thin grey text strokes would
  * be broken into dots and fade away on the STN panel.
  */
-static void dither_luma(const uint8_t *luma, int W, int H) {
+static void dither_luma(const uint8_t *luma, int W, int H, bool dither) {
     const int edge = cfg.dither_edge, th0 = cfg.threshold;
     for (int y = 0; y < H; y++) {
         const uint8_t *r = luma + (size_t)y * W;
         const uint8_t *up = y > 0 ? r - W : r, *dn = y < H - 1 ? r + W : r;
         for (int x = 0; x < W; x++) {
-            int l = r[x], th = th0;
-            if (cfg.dither) {
-                bool sharp = false;
+            int l = r[x];
+            bool sharp = !dither;
+            if (dither) {
                 if (edge > 0) { /* any of the 8 neighbours far off? */
                     int x0 = x > 0 ? x - 1 : x, x1 = x < W - 1 ? x + 1 : x;
                     for (int nx = x0; nx <= x1 && !sharp; nx++)
                         sharp = abs(l - up[nx]) > edge || abs(l - r[nx]) > edge ||
                                 abs(l - dn[nx]) > edge;
                 }
-                if (!sharp) th = DITHER_T(y, x) * 16 + 8;
             }
-            img[(size_t)y * W + x] = l < th; /* dark source pixel -> ink */
+            /* dark source pixel -> ink */
+            for (int f = 0; f < cfg.frc; f++)
+                planes[f][(size_t)y * W + x] = l < (sharp ? th0 : dither_threshold(y, x, f));
         }
     }
 }
@@ -636,7 +687,7 @@ static void fb_render(void) {
         }
         for (int x = 0; x < W; x++) luma[(size_t)y * W + x] = (uint8_t)(sum[x] / (unsigned)(s * s));
     }
-    dither_luma(luma, W, cfg.height);
+    dither_luma(luma, W, cfg.height, cfg.dither);
 }
 
 /* ------------------------------------------------------ runtime flags */
@@ -710,6 +761,8 @@ static void usage(void) {
         "  --dither-edge N     with --dither, pixels next to a brightness jump above N\n"
         "                      use the threshold so text stays sharp (default 48,\n"
         "                      0 = dither everything)\n"
+        "  --frc               greys over time too: 4 frames in turn, 65 levels\n"
+        "                      (SMI engine; applies wherever dithering does)\n"
         "  --dither-matrix M   balanced | bayer (default balanced; bayer gives\n"
         "                      horizontal stripes on the STN panel)\n"
         "  --fb-offset X,Y     top-left of the region read from the framebuffer\n"
@@ -742,6 +795,7 @@ static void fill_smi_params(struct smi_params *p) {
     p->tick_ns = cfg.smi_tick_ns;
     p->ticks_per_clock = cfg.smi_tpc;
     p->lp_ticks = cfg.smi_lp_ticks;
+    p->nframes = cfg.frc;
     p->dma_chan = cfg.dma_chan;
     p->pll_mhz = strstr(model, "Raspberry Pi 4") || strstr(model, "Compute Module 4") ? 750 : 500;
     for (int i = 0; i < 8; i++) p->data_sd[i] = data_pins[i] - 8;
@@ -766,8 +820,8 @@ static int run_smi(bool fb_source) {
 
     struct smi_params p;
     fill_smi_params(&p);
-    uint8_t *packed = malloc((size_t)half * clocks);
-    pack(packed);
+    uint8_t *packed = malloc((size_t)half * clocks * cfg.frc);
+    pack_all(packed);
     if (smi_open(&p, packed) || smi_start()) {
         smi_stop();
         gpio_release();
@@ -781,6 +835,7 @@ static int run_smi(bool fb_source) {
             cfg.width, cfg.height, l->fps, l->tick_ns, scp_mhz, l->ticks_per_line,
             100.0 * (clocks * cfg.smi_tpc) / l->ticks_per_line, cfg.dma_chan,
             cfg.no_vee ? "disabled" : "enabled after warm-up");
+    if (cfg.frc > 1) fprintf(stderr, "FRC: %d frames per image\n", cfg.frc);
 
     uint64_t start = now_ns(), last_stats = start;
     uint64_t vee_at = start + (uint64_t)(cfg.vee_delay_frames * 1e9 / l->fps);
@@ -790,7 +845,7 @@ static int run_smi(bool fb_source) {
         bool inv_changed = poll_flag_files();
         if (fb_source || inv_changed) {
             if (fb_source) fb_render();
-            pack(packed);
+            pack_all(packed);
             if (smi_show(packed))
                 swap_fail++;
             else
@@ -842,7 +897,7 @@ int main(int argc, char **argv) {
         {"engine", 1, 0, 'E'},    {"smi-tick-ns", 1, 0, 'k'}, {"smi-clock-ticks", 1, 0, 'K'},
         {"smi-lp-ticks", 1, 0, 'P'}, {"dma-chan", 1, 0, 'D'}, {"invert-file", 1, 0, 'I'},
         {"dither-file", 1, 0, 'J'},   {"dither-edge", 1, 0, 'G'},
-        {"dither-matrix", 1, 0, 'M'},
+        {"dither-matrix", 1, 0, 'M'}, {"frc", 0, 0, 'R'},
         {0, 0, 0, 0}};
     static const char *engine_names[] = {"smi", "bitbang", NULL};
     int o;
@@ -880,6 +935,7 @@ int main(int argc, char **argv) {
         case 'J': cfg.dither_file = optarg; break;
         case 'G': cfg.dither_edge = atoi(optarg); break;
         case 'M': cfg.dither_matrix = parse_enum(optarg, dither_mat_names); break;
+        case 'R': cfg.frc = 4; break;
         default: usage(); return o == 'h' ? 0 : 2;
         }
     }
@@ -888,6 +944,10 @@ int main(int argc, char **argv) {
         cfg.conv_hz < 1 || cfg.smi_tick_ns < 10 || cfg.smi_lp_ticks < 1 ||
         (cfg.smi_tpc != 2 && cfg.smi_tpc != 3)) {
         fprintf(stderr, "invalid option values\n");
+        return 2;
+    }
+    if (cfg.frc > 1 && cfg.engine != ENGINE_SMI) {
+        fprintf(stderr, "--frc needs the SMI engine\n");
         return 2;
     }
     invert_base = cfg.invert;
@@ -901,7 +961,9 @@ int main(int argc, char **argv) {
     }
     if (cfg.cpu < 0 || cfg.cpu >= sysconf(_SC_NPROCESSORS_CONF)) cfg.cpu = 0;
 
-    img = calloc((size_t)cfg.width * cfg.height, 1);
+    for (int f = 0; f < cfg.frc; f++) planes[f] = calloc((size_t)cfg.width * cfg.height, 1);
+    img = planes[0];
+    luma_buf = calloc((size_t)cfg.width * cfg.height, 1);
     for (int i = 0; i < 3; i++) frames[i] = calloc((size_t)half * clocks, 1);
 
     /* Prepare the first image before touching the hardware. */
@@ -913,6 +975,7 @@ int main(int argc, char **argv) {
         }
     } else if (!strncmp(cfg.source, "pbm:", 4)) {
         if (!load_pbm(cfg.source + 4)) return 1;
+        sync_planes();
     } else if (!strcmp(cfg.source, "fb") || !strncmp(cfg.source, "fb:", 3)) {
         if (!fb_open(cfg.source[2] ? cfg.source + 3 : "/dev/fb0")) return 1;
         kind = SRC_FB;

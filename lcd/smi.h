@@ -22,6 +22,7 @@ struct smi_params {
     int tick_ns;         /* requested tick length */
     int ticks_per_clock; /* 3: setup/high/hold (safe), 2: data changes on rising edge */
     int lp_ticks;        /* LP pulse width in ticks */
+    int nframes;         /* frames per image, looped in turn (FRC greys); 0 or 1 = one */
     /* hardware */
     int dma_chan;
     double pll_mhz;     /* PLLD: 500 on Pi 1-3, 750 on Pi 4 */
@@ -55,6 +56,7 @@ int smi_open(const struct smi_params *p, const uint8_t *first_frame);
 int smi_start(void);
 int smi_show(const uint8_t *packed);
 unsigned smi_poll(void);
+/* smi_open() and smi_show() take nframes packed frames back to back. */
 /* Busy-measures the real frame rate for about `seconds` by following the DMA.
  * Below the nominal rate means the DMA can't keep the SMI fed and lines are
  * being stretched (bus contention). */
