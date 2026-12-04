@@ -802,8 +802,14 @@ static int run_smi(bool fb_source) {
             vee_on = true;
         }
         if (cfg.stats && t - last_stats >= 5000000000ull) {
-            fprintf(stderr, "SMI %.1f fps | frame updates %u, failed %u | SMI restarts %u\n",
-                    l->fps, swaps, swap_fail, restarts);
+            double real = smi_measure_fps(0.5);
+            fprintf(stderr,
+                    "SMI %.1f fps, measured %.2f (%.1f%%) | frame updates %u, failed %u | "
+                    "SMI restarts %u\n",
+                    l->fps, real, 100.0 * real / l->fps, swaps, swap_fail, restarts);
+            if (real < l->fps * 0.99)
+                fprintf(stderr, "  DMA can't keep up: lines are being stretched. Try "
+                                "--smi-clock-ticks 2 --smi-tick-ns 200\n");
             swaps = swap_fail = 0;
             last_stats = t;
         }

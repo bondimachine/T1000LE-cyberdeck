@@ -55,6 +55,10 @@ int smi_open(const struct smi_params *p, const uint8_t *first_frame);
 int smi_start(void);
 int smi_show(const uint8_t *packed);
 unsigned smi_poll(void);
+/* Busy-measures the real frame rate for about `seconds` by following the DMA.
+ * Below the nominal rate means the DMA can't keep the SMI fed and lines are
+ * being stretched (bus contention). */
+double smi_measure_fps(double seconds);
 void smi_stop(void);
 const struct smi_layout *smi_get_layout(void);
 

@@ -277,6 +277,7 @@ Go step by step. Stop at the first thing that looks wrong.
    | Smeared, shifted or jittering rows | slow the clock: `--smi-tick-ns 200` (SMI) or `--slowdown 16` (bitbang). If that fixes it, the 3.3V clocks are marginal: add series resistors or the clock buffer |
    | Random dark rows (bitbang) | the scan thread was interrupted: see the bitbang setup, or use the SMI engine |
    | Flicker | raise `--fps` |
+   | SMI: horizontal stripes only while playing video or under load | the DMA can't keep the SMI fed through bus contention, so some lines get stretched and show darker. `--stats` measures the real frame rate (it pauses updates for half a second every 5 s to do it); below the nominal rate confirms it. Halve the data rate with `--smi-clock-ticks 2 --smi-tick-ns 200` |
    | SMI: "shifting it takes ... ticks" error at startup | the clock is too slow for that refresh rate: lower `--smi-tick-ns` or `--fps` |
 
    **SMI speed tuning:** `--smi-tick-ns` sets the SCP speed. The SCP high

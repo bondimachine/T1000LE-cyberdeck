@@ -139,6 +139,7 @@ void smi_build(const struct smi_params *p, const struct smi_layout *l, const uin
 /* DMA channel registers, as word indices */
 #define DMA_CS 0
 #define DMA_CONBLK 1
+#define DMA_SOURCE 3
 #define DMA_DEBUG 8
 #define DMA_ENABLE_WORD (0xFF0 / 4)
 
@@ -437,6 +438,37 @@ int smi_show(const uint8_t *packed) {
     S.cur = nxt;
     memcpy(S.last, packed, S.packed_bytes);
     return 0;
+}
+
+/* Where the DMA is in the frame it is sending, in bytes, or -1. */
+static long frame_pos(void) {
+    uint32_t s = S.dma[DMA_SOURCE];
+    for (int f = 0; f < 2; f++) {
+        uint32_t b = busof(S.wave[f]);
+        if (s >= b && s - b < S.wave_bytes) return (long)(s - b);
+    }
+    return -1;
+}
+
+double smi_measure_fps(double seconds) {
+    uint64_t t0 = now_ns(), end = t0 + (uint64_t)(seconds * 1e9), t = t0;
+    long first = -1, prev = -1, pos = -1;
+    unsigned wraps = 0;
+    while (t < end) {
+        pos = frame_pos();
+        t = now_ns();
+        if (pos < 0) continue;
+        if (first < 0) {
+            first = prev = pos;
+            t0 = t;
+            continue;
+        }
+        if (pos < prev - (long)S.wave_bytes / 2) wraps++; /* went round */
+        prev = pos;
+    }
+    if (first < 0 || t <= t0) return 0;
+    double frames = wraps + (double)(prev - first) / (double)S.wave_bytes;
+    return frames * 1e9 / (double)(t - t0);
 }
 
 unsigned smi_poll(void) {
