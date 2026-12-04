@@ -88,8 +88,10 @@ static struct {
     .invert_file = "/etc/t1kfb/invert",
     .dither_file = "/etc/t1kfb/dither",
     .engine = ENGINE_SMI,
-    .smi_tick_ns = 100,
-    .smi_tpc = 3,
+    /* 2 ticks of 200 ns: SCP 2.5 MHz at 70 Hz with half the DMA traffic of
+     * 3 x 100 ns, which kept stripes off the panel under video load. */
+    .smi_tick_ns = 200,
+    .smi_tpc = 2,
     .smi_lp_ticks = 2,
     .dma_chan = 10,
     .width = 640,
@@ -686,9 +688,9 @@ static void usage(void) {
         "  --fps N             refresh rate (default 70)\n"
         "  --engine E          smi (DMA, hardware timed; default) | bitbang (CPU loop)\n"
         "SMI engine:\n"
-        "  --smi-tick-ns N     length of one output step (default 100)\n"
-        "  --smi-clock-ticks N 3: SCP setup/high/hold (default), 2: data changes on\n"
-        "                      the SCP rising edge (faster, needs a falling-edge panel)\n"
+        "  --smi-tick-ns N     length of one output step (default 200)\n"
+        "  --smi-clock-ticks N 2: data changes on the SCP rising edge (default; half\n"
+        "                      the DMA traffic), 3: SCP setup/high/hold\n"
         "  --smi-lp-ticks N    LP pulse width in ticks (default 2)\n"
         "  --dma-chan N        DMA channel (default 10)\n"
         "Bitbang engine:\n"
@@ -808,8 +810,8 @@ static int run_smi(bool fb_source) {
                     "SMI restarts %u\n",
                     l->fps, real, 100.0 * real / l->fps, swaps, swap_fail, restarts);
             if (real < l->fps * 0.99)
-                fprintf(stderr, "  DMA can't keep up: lines are being stretched. Try "
-                                "--smi-clock-ticks 2 --smi-tick-ns 200\n");
+                fprintf(stderr, "  DMA can't keep up: lines are being stretched. Lower the "
+                                "data rate (longer --smi-tick-ns or lower --fps)\n");
             swaps = swap_fail = 0;
             last_stats = t;
         }

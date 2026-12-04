@@ -251,8 +251,8 @@ Go step by step. Stop at the first thing that looks wrong.
 1. **Scope or meter only, no panel.** Run `sudo ./t1kfb --no-vee --stats`.
    - **SMI engine:** the startup line prints the tick length, the SCP
      frequency, the actual refresh rate, and how much of each line the shift
-     uses. With the defaults (100 ns tick, 3 ticks per clock) that's SCP
-     3.3 MHz and 70 Hz. If your meter has a frequency mode, FP (PJ7-7)
+     uses. With the defaults (200 ns tick, 2 ticks per clock) that's SCP
+     2.5 MHz and 70 Hz. If your meter has a frequency mode, FP (PJ7-7)
      should read the printed fps and LP the fps × 200. That confirms the SMI
      clock is what the driver assumes.
    - **Bitbang engine:** SCP about 2.2 MHz in bursts, LP 14 kHz, FP 70 Hz,
@@ -277,15 +277,17 @@ Go step by step. Stop at the first thing that looks wrong.
    | Smeared, shifted or jittering rows | slow the clock: `--smi-tick-ns 200` (SMI) or `--slowdown 16` (bitbang). If that fixes it, the 3.3V clocks are marginal: add series resistors or the clock buffer |
    | Random dark rows (bitbang) | the scan thread was interrupted: see the bitbang setup, or use the SMI engine |
    | Flicker | raise `--fps` |
-   | SMI: horizontal stripes only while playing video or under load | the DMA can't keep the SMI fed through bus contention, so some lines get stretched and show darker. `--stats` measures the real frame rate (it pauses updates for half a second every 5 s to do it); below the nominal rate confirms it. Halve the data rate with `--smi-clock-ticks 2 --smi-tick-ns 200` |
+   | SMI: horizontal stripes only while playing video or under load | the DMA can't keep the SMI fed through bus contention, so some lines get stretched and show darker. `--stats` measures the real frame rate (it pauses updates for half a second every 5 s to do it); below the nominal rate confirms it. The defaults (`--smi-clock-ticks 2 --smi-tick-ns 200`) already halve the data rate compared with 3 × 100 ns, which fixed it on a Pi 3B; if it comes back, lower `--fps` |
    | SMI: "shifting it takes ... ticks" error at startup | the clock is too slow for that refresh rate: lower `--smi-tick-ns` or `--fps` |
 
-   **SMI speed tuning:** `--smi-tick-ns` sets the SCP speed. The SCP high
-   time is one tick, and a clock is 3 ticks. Your panel worked with bitbang
-   `--slowdown 6`, which on a Pi 3 is roughly 60 ns high, so the 100 ns
-   default has margin. Lower it until the image breaks, then go back up.
-   `--smi-clock-ticks 2` makes a clock 2 ticks by changing data on the
-   rising edge. That only works if the panel latches on the falling edge.
+   **SMI speed tuning:** `--smi-tick-ns` sets the SCP speed. By default a
+   clock is 2 ticks of 200 ns: data changes on the SCP rising edge and the
+   panel latches on the falling edge (confirmed on the T1000LE panel). That
+   sends half the DMA traffic of `--smi-clock-ticks 3 --smi-tick-ns 100`
+   (setup/high/hold), which striped under video load on a Pi 3B because the
+   DMA fell behind. Every tick is a 16-bit word, so a longer tick means less
+   bus traffic; keep the shift within the line (the startup line shows the
+   percentage).
    | Panel shows nothing but timing is right | check VEE is actually reaching PJ7-16 |
    | Image readable but no backlight | `--backlight high`; check the inverter's power |
 
